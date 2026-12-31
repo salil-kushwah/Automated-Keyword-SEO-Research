@@ -399,8 +399,8 @@ def _measure_pair_ratio(
         series_map.get(ref_term, []), complete_weeks_only=complete_only
     )["avg_interest"]
 
-    if term_avg < min_reliable_avg or ref_avg < min_reliable_avg or ref_avg <= 0:
-        return None, term_avg, ref_avg, from_cache, provider
+    if term_avg is None or ref_avg is None or term_avg < min_reliable_avg or ref_avg < min_reliable_avg or ref_avg <= 0:
+        return None, float(term_avg or 0.0), float(ref_avg or 0.0), from_cache, provider
     return round(term_avg / ref_avg, 6), term_avg, ref_avg, from_cache, provider
 
 
@@ -416,11 +416,12 @@ def compute_industry_anchor_scales(
     delay_sec: float = config.TRENDS_DELAY_SEC,
     max_retries: int = config.TRENDS_MAX_RETRIES,
     backoff_base_sec: float = config.TRENDS_BACKOFF_BASE_SEC,
-) -> tuple[dict[str, float | None], int, int, TrendsProvider | None]:
+) -> tuple[dict[str, float | None], int, int, TrendsProvider | None, bool]:
     """Compute multiplier per industry scaling its benchmark against `global_anchor`.
 
     Refuses direct ratios whenever either term averages below `min_reliable_avg` (10.0),
     bridging through mid-sized terms whose hops each satisfy `min_avg >= min_reliable_avg`.
+    Returns `(scales, cache_hits, network_calls, provider, hit_rate_limit)`.
     """
     scales: dict[str, float | None] = {}
     bench_to_industries: dict[str, list[str]] = defaultdict(list)
@@ -433,11 +434,12 @@ def compute_industry_anchor_scales(
 
     unique_benchmarks = list(bench_to_industries.keys())
     if not unique_benchmarks:
-        return scales, 0, 0, trends_provider
+        return scales, 0, 0, trends_provider, False
 
     hits = 0
     calls = 0
     provider = trends_provider
+    hit_rate_limit = False
     trusted_vs_anchor: dict[str, float] = {global_anchor: 1.0}
     unresolved: dict[str, tuple[float, float]] = {}
 
@@ -455,11 +457,12 @@ def compute_industry_anchor_scales(
                 backoff_base_sec=backoff_base_sec,
             )
         except TrendsRateLimitError:
+            hit_rate_limit = True
             for rem in unique_benchmarks:
                 if rem not in trusted_vs_anchor:
                     for ind in bench_to_industries[rem]:
                         scales[ind] = None
-            return scales, hits, calls, provider
+            return scales, hits, calls, provider, hit_rate_limit
 
         hits += 1 if from_cache else 0
         calls += 0 if from_cache else 1
@@ -474,7 +477,7 @@ def compute_industry_anchor_scales(
         pending = dict(unresolved)
 
         def _try_bridge_for_pending(bridge: str) -> None:
-            nonlocal hits, calls, provider
+            nonlocal hits, calls, provider, hit_rate_limit
             scale_bridge = trusted_vs_anchor.get(bridge)
             if scale_bridge is None:
                 return
@@ -493,7 +496,8 @@ def compute_industry_anchor_scales(
                         backoff_base_sec=backoff_base_sec,
                     )
                 except TrendsRateLimitError:
-                    continue
+                    hit_rate_limit = True
+                    break
                 hits += 1 if from_cache else 0
                 calls += 0 if from_cache else 1
                 if ratio_vs_bridge is not None:
@@ -511,7 +515,7 @@ def compute_industry_anchor_scales(
             key=lambda b: abs(trusted_vs_anchor[b] - 1.0),
         )
         for bridge in existing_bridges:
-            if not pending:
+            if not pending or hit_rate_limit:
                 break
             _try_bridge_for_pending(bridge)
 
@@ -520,7 +524,7 @@ def compute_industry_anchor_scales(
             bridge_terms if bridge_terms is not None else config.TRENDS_ANCHOR_BRIDGE_TERMS
         )
         for bridge in extra_bridges:
-            if not pending:
+            if not pending or hit_rate_limit:
                 break
             if bridge in trusted_vs_anchor:
                 continue
@@ -537,6 +541,7 @@ def compute_industry_anchor_scales(
                     backoff_base_sec=backoff_base_sec,
                 )
             except TrendsRateLimitError:
+                hit_rate_limit = True
                 break
             hits += 1 if from_cache else 0
             calls += 0 if from_cache else 1
@@ -546,7 +551,7 @@ def compute_industry_anchor_scales(
 
         # Pass 3: try newly solved benchmarks for any chained 2-hop small/large terms.
         for bridge in [b for b in list(trusted_vs_anchor) if b not in existing_bridges and b != global_anchor]:
-            if not pending:
+            if not pending or hit_rate_limit:
                 break
             _try_bridge_for_pending(bridge)
 
@@ -554,7 +559,7 @@ def compute_industry_anchor_scales(
             for ind in bench_to_industries[bench]:
                 scales[ind] = None
 
-    return scales, hits, calls, provider
+    return scales, hits, calls, provider, hit_rate_limit
 
 
 def _apply_anchor_scale(
@@ -823,7 +828,7 @@ def run_trends_filter(
     grouped = group_keywords_by_industry(raw_keywords)
 
     provider = trends_provider
-    anchor_scales, a_hits, a_calls, provider = compute_industry_anchor_scales(
+    anchor_scales, a_hits, a_calls, provider, hit_rate_limit = compute_industry_anchor_scales(
         list(grouped.keys()),
         cache=cache,
         global_anchor=global_anchor,
@@ -843,9 +848,10 @@ def run_trends_filter(
     cache_hits = a_hits
     network_calls = a_calls
     rescued_count = 0
-    hit_rate_limit = False
 
     for industry_key, group_items in grouped.items():
+        if hit_rate_limit:
+            break
         active_benchmark = (
             benchmark_keyword
             if benchmark_keyword is not None
@@ -860,7 +866,7 @@ def run_trends_filter(
             ind_hits,
             ind_calls,
             provider,
-            hit_rate_limit,
+            ind_rate_limit,
         ) = _evaluate_batches(
             batches,
             cache=cache,
@@ -878,6 +884,7 @@ def run_trends_filter(
         completed_batches += ind_completed
         cache_hits += ind_hits
         network_calls += ind_calls
+        hit_rate_limit = hit_rate_limit or ind_rate_limit
 
         if hit_rate_limit:
             break
@@ -898,7 +905,7 @@ def run_trends_filter(
                     r_hits,
                     r_calls,
                     provider,
-                    hit_rate_limit,
+                    r_rate_limit,
                 ) = _evaluate_batches(
                     rescue_batches,
                     cache=cache,
@@ -915,6 +922,7 @@ def run_trends_filter(
                 completed_batches += r_completed
                 cache_hits += r_hits
                 network_calls += r_calls
+                hit_rate_limit = hit_rate_limit or r_rate_limit
 
                 for kw, new_rec in rescue_map.items():
                     prev_rec = all_evaluated.get(kw)

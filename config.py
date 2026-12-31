@@ -201,7 +201,7 @@ PRE_SERP_BLOCKLIST_PATTERNS: list[str] = [
     "salary",
 ]
 
-AUTOCOMPLETE_URL = "http://google.com/complete/search"
+AUTOCOMPLETE_URL = "https://google.com/complete/search"
 AUTOCOMPLETE_GL = "us"
 AUTOCOMPLETE_HL = "en"
 AUTOCOMPLETE_TIMEOUT_SEC = 10
@@ -251,6 +251,7 @@ NAVIGATIONAL_FORCE_SKIP: set[str] = {
     "wise price calculator",
     "rent vs buy calculator nyt",
 }
+MIN_BUILD_COMPETITION_SCORE = 3.5
 
 # Deterministic competition scoring weights by SERP result category (Item 3 & 12)
 CATEGORY_WEAKNESS_WEIGHTS: dict[str, float] = {

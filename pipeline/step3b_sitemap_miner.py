@@ -16,7 +16,7 @@ import requests
 import config
 from utils.cache import DiskCache
 from utils.filters import has_stale_year, is_skipped_domain, matches_blocklist
-from utils.storage import atomic_write_json, upsert_records
+from utils.storage import atomic_write_json, merge_industry_records
 
 _DATE_ARCHIVE_RE = re.compile(r"/(?:19|20)\d{2}/\d{2}/")
 _LONG_NUMERIC_ID_RE = re.compile(r"\b\d{4,}\b")
@@ -90,7 +90,8 @@ def _fetch_text_cached(
         status_code = 0
         text = ""
 
-    cache.set(url, {"status_code": status_code, "text": text}, metadata={"url": url})
+    if status_code != 0 and status_code < 500:
+        cache.set(url, {"status_code": status_code, "text": text}, metadata={"url": url})
     if delay_sec > 0:
         time.sleep(delay_sec)
     return status_code, text, False
@@ -299,10 +300,11 @@ def run_sitemap_miner(
         if len(mined_keywords) >= max_keywords:
             break
 
-    merged_keywords = upsert_records(
+    merged_keywords = merge_industry_records(
         out_file,
         list_key="keywords",
         new_records=mined_keywords,
+        industry=industry,
     )
     payload: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),

@@ -2081,13 +2081,14 @@ def test_anchor_scaling_refuses_sub10_and_uses_midpoint_bridge(
             # Ultra obscure bench reads <10 everywhere -> must remain None.
             return ({kw: ([0.5] * 105 if kw == "ultra obscure bench" else [50.0] * 105) for kw in keywords}, False)
 
-    scales, _, _, _ = compute_industry_anchor_scales(
+    scales, _, _, _, hit_rl = compute_industry_anchor_scales(
         ["dev_ai", "fintech_freelance", "dead_tiny"],
         cache=DiskCache(tmp_path / "cache", namespace="trends"),
         bridge_terms=["paypal fee calculator"],
         trends_provider=_BridgeProvider(),
         delay_sec=0.0,
     )
+    assert hit_rl is False
     assert scales["dev_ai"] == 1.0
     # 0.40 * 0.25 = 0.10 (trusted 2-hop via >=10 on both hops, never trusting the 1.5 direct reading!)
     assert scales["fintech_freelance"] == pytest.approx(0.10)
@@ -2112,6 +2113,381 @@ def test_percentile_demand_no_cap_above_100_and_200() -> None:
     scores = dict(zip(df["keyword"], df["composite_score"]))
     # Same competition/trend/RPM -> scores MUST strictly increase with demand above 100 and 200!
     assert scores["tool val 1500.0"] > scores["tool val 350.0"] > scores["tool val 120.0"] > scores["tool val 30.0"]
+
+
+def test_dedup_keeps_build_over_higher_interest_stale_or_skip() -> None:
+    """Bug-fix 1: Valid BUILD row beats higher-interest stale/SKIP duplicates sharing >=3 URLs."""
+    shared_urls = [{"link": f"https://shared{i}.example/calc"} for i in range(1, 5)]
+    opps = [
+        {
+            "keyword": "paypal fee calculator 2024",
+            "normalized_interest": 95.0,
+            "cross_industry_interest": 95.0,
+            "organic_results": shared_urls,
+            "audit": _make_v3_audit("paypal fee calculator 2024", verdict="BUILD").model_dump(),
+        },
+        {
+            "keyword": "paypal widget info",
+            "normalized_interest": 90.0,
+            "cross_industry_interest": 90.0,
+            "organic_results": shared_urls,
+            "audit": _make_v3_audit("paypal widget info", verdict="SKIP", google_widget_blocks_clicks=True).model_dump(),
+        },
+        {
+            "keyword": "paypal seller fee calc",
+            "normalized_interest": 45.0,
+            "cross_industry_interest": 45.0,
+            "organic_results": shared_urls,
+            "audit": _make_v3_audit("paypal seller fee calc", verdict="BUILD").model_dump(),
+        },
+    ]
+    merged = merge_duplicate_opportunities(opps)
+    assert len(merged) == 1
+    assert merged[0]["keyword"] == "paypal seller fee calc"
+    assert set(merged[0]["variants"]) == {"paypal fee calculator 2024", "paypal widget info"}
+
+
+def test_measure_pair_ratio_empty_series_and_anchor_429_propagates_partial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug-fix 2: Empty partial Trends series doesn't crash, and anchor 429 sets partial=True."""
+    from pipeline.step2_trends import _measure_pair_ratio, compute_industry_anchor_scales
+
+    cache = DiskCache(tmp_path / "cache", namespace="trends")
+
+    class _PartialEmptyProvider:
+        def fetch_interest_over_time(self, keywords, timeframe, geo):
+            # Term non-empty, ref missing/empty -> analyze_interest_series["avg_interest"] == None
+            return ({keywords[0]: [25.0] * 105, config.TRENDS_GLOBAL_ANCHOR: []}, False)
+
+    ratio, t_avg, r_avg, _, _ = _measure_pair_ratio(
+        "some bench",
+        config.TRENDS_GLOBAL_ANCHOR,
+        cache=cache,
+        min_reliable_avg=10.0,
+        provider=_PartialEmptyProvider(),
+        trendreq_factory=None,
+        delay_sec=0.0,
+        max_retries=0,
+        backoff_base_sec=0.0,
+    )
+    assert ratio is None
+    assert t_avg == 25.0
+    assert r_avg == 0.0
+
+    # Anchor 429 propagates hit_rate_limit=True and preserves existing 2_trend_filtered.json.
+    monkeypatch.setattr(
+        config,
+        "INDUSTRY_CONFIGS",
+        {"infra_dns": {"benchmark": "dns lookup", "rpm_tier": "High", "seeds": ["dmarc"]}},
+    )
+    raw_path = tmp_path / "1_raw.json"
+    out_path = tmp_path / "2_trends.json"
+    raw_path.write_text(
+        json.dumps({"keywords": [{"keyword": "dmarc checker", "industry": "infra_dns"}]}),
+        encoding="utf-8",
+    )
+    out_path.write_text(
+        json.dumps({"candidates": [{"keyword": "existing row", "industry": "infra_dns", "cross_industry_interest": 30.0}]}),
+        encoding="utf-8",
+    )
+
+    class _RateLimitedAnchorProvider:
+        def fetch_interest_over_time(self, keywords, timeframe, geo):
+            raise TooManyRequestsError(message="429", response=MagicMock(status_code=429))
+
+    scales, _, _, _, hit_rl = compute_industry_anchor_scales(
+        ["infra_dns"],
+        cache=DiskCache(tmp_path / "c2", namespace="trends"),
+        trends_provider=_RateLimitedAnchorProvider(),
+        delay_sec=0.0,
+        max_retries=0,
+        backoff_base_sec=0.0,
+    )
+    assert hit_rl is True
+    assert scales["infra_dns"] is None
+
+    res = run_trends_filter(
+        input_path=raw_path,
+        output_path=out_path,
+        cache_dir=tmp_path / "c3",
+        industry="infra_dns",
+        trends_provider=_RateLimitedAnchorProvider(),
+        delay_sec=0.0,
+        max_retries=0,
+        backoff_base_sec=0.0,
+    )
+    assert res["partial"] is True
+    assert [c["keyword"] for c in res["candidates"]] == ["existing row"]
+
+
+def test_competition_score_floor_forces_skip_in_guardrails_and_ranking() -> None:
+    """Bug-fix 3: competition_score < MIN_BUILD_COMPETITION_SCORE forces SKIP in guardrails and Step 4."""
+    from pipeline.step3_serp_audit import apply_audit_guardrails
+
+    big_serp = [
+        SerpResultClassification(position=1, domain="www.omnicalculator.com", category="small_site_tool"),
+        SerpResultClassification(position=2, domain="calculator.net", category="small_site_tool"),
+        SerpResultClassification(position=3, domain="calculatorsoup.com", category="official_page"),
+    ]
+    raw_audit = SerpAuditResult(
+        keyword="percentage calc",
+        has_clear_tool_intent=True,
+        is_navigational=False,
+        google_widget_blocks_clicks=False,
+        answered_by_one_line_fact=False,
+        result_classifications=big_serp,
+        weakness_reasons=["All major tools"],
+        execution_type="Client-Side",
+        verdict="BUILD",
+    )
+    guarded = apply_audit_guardrails(raw_audit, "percentage calc")
+    assert compute_competition_score(guarded.result_classifications) < config.MIN_BUILD_COMPETITION_SCORE
+    assert guarded.verdict == "SKIP"
+
+    # Also enforced directly in Step 4 ranking even on pre-existing BUILD rows.
+    df = rank_opportunities_dataframe(
+        [
+            {
+                "keyword": "percentage calc",
+                "industry": "dev_ai",
+                "normalized_interest": 80.0,
+                "cross_industry_interest": 80.0,
+                "trend_slope": "stable",
+                "audit": raw_audit.model_dump(),
+            }
+        ]
+    )
+    assert df.loc[0, "verdict"] == "SKIP"
+    assert "MIN_BUILD_COMPETITION_SCORE" in df.loc[0, "weakness_reasons"]
+
+
+def test_llm_rpd_exhausted_fail_fast_and_used_model_recording(tmp_path: Path) -> None:
+    """Bug-fix 4: No retry sleep when all models exhausted or final fallback hits RPD; caches actual model."""
+    from pipeline.step3_serp_audit import _audit_serp_with_gemini_raw
+
+    exhausted = {"gemini-3.5-flash-lite", "gemini-3.1-flash-lite"}
+    mock_client = MagicMock()
+    with patch("utils.llm.time.sleep") as mock_sleep, pytest.raises(RuntimeError, match="exhausted"):
+        generate_structured_json(
+            prompt="test",
+            schema=SerpAuditResult,
+            model_name="gemini-3.5-flash-lite",
+            fallback_models=["gemini-3.1-flash-lite"],
+            temperature=0.1,
+            api_key="test-key",
+            client=mock_client,
+            exhausted_models=exhausted,
+        )
+    mock_client.models.generate_content.assert_not_called()
+    mock_sleep.assert_not_called()
+
+    # Final fallback hitting RPD raises immediately without 35s sleep.
+    rpd_err = RuntimeError("429 GenerateRequestsPerDayPerProjectPerModel exceeded")
+    mock_client.models.generate_content.side_effect = [rpd_err]
+    with patch("utils.llm.time.sleep") as mock_sleep2, pytest.raises(RuntimeError, match="GenerateRequestsPerDay"):
+        generate_structured_json(
+            prompt="test",
+            schema=SerpAuditResult,
+            model_name="gemini-3.5-flash",
+            fallback_models=[],
+            temperature=0.1,
+            api_key="test-key",
+            client=mock_client,
+            exhausted_models=set(),
+        )
+    mock_sleep2.assert_not_called()
+
+    # Fallback success records actual model used in cache key + metadata.
+    expected = _make_v3_audit("jwt parser", verdict="BUILD")
+    mock_client.models.generate_content.side_effect = [
+        rpd_err,
+        SimpleNamespace(parsed=expected, text=expected.model_dump_json()),
+    ]
+    gem_cache = DiskCache(tmp_path / "cache", namespace="gemini")
+    serp_summary = {"organic_results": []}
+    _, guarded, from_cache, _ = _audit_serp_with_gemini_raw(
+        keyword="jwt parser",
+        serp_summary=serp_summary,
+        cache=gem_cache,
+        gemini_api_key="k",
+        client=mock_client,
+        model_name="gemini-3.5-flash-lite",
+        fallback_models=["gemini-3.1-flash-lite"],
+        exhausted_models=set(),
+    )
+    assert from_cache is False
+    assert guarded.keyword == "jwt parser"
+    from utils.cache import compute_md5
+
+    fallback_key = {
+        "keyword": "jwt parser",
+        "model": "gemini-3.1-flash-lite",
+        "prompt_version": SERP_AUDIT_PROMPT_VERSION,
+        "serp_md5": compute_md5(serp_summary),
+    }
+    assert gem_cache.has(fallback_key) is True
+    _, _, hit_cached, _ = _audit_serp_with_gemini_raw(
+        keyword="jwt parser",
+        serp_summary=serp_summary,
+        cache=gem_cache,
+        gemini_api_key="k",
+        client=mock_client,
+        model_name="gemini-3.5-flash-lite",
+        fallback_models=["gemini-3.1-flash-lite"],
+    )
+    assert hit_cached is True
+
+
+def test_sitemap_miner_skips_transient_error_caching_and_purges_stale_all(tmp_path: Path) -> None:
+    """Bug-fix 5: Do not cache status 0 or 5xx sitemap fetches; industry='all' purges stale keywords."""
+    import requests as req_mod
+    from pipeline.step3b_sitemap_miner import _fetch_text_cached
+
+    sm_cache = DiskCache(tmp_path / "cache", namespace="sitemaps")
+    sess = MagicMock()
+    sess.get.side_effect = [
+        req_mod.Timeout("timed out"),
+        SimpleNamespace(status_code=503, text="Service Unavailable"),
+        SimpleNamespace(status_code=404, text="Not Found"),
+        SimpleNamespace(status_code=200, text="<urlset/>"),
+    ]
+
+    s0, _, c0 = _fetch_text_cached("https://a.example/sitemap.xml", cache=sm_cache, session=sess, delay_sec=0.0)
+    s503, _, c503 = _fetch_text_cached("https://b.example/sitemap.xml", cache=sm_cache, session=sess, delay_sec=0.0)
+    s404, _, c404 = _fetch_text_cached("https://c.example/sitemap.xml", cache=sm_cache, session=sess, delay_sec=0.0)
+    s200, _, c200 = _fetch_text_cached("https://d.example/sitemap.xml", cache=sm_cache, session=sess, delay_sec=0.0)
+
+    assert (s0, c0) == (0, False)
+    assert (s503, c503) == (503, False)
+    assert (s404, c404) == (404, False)
+    assert (s200, c200) == (200, False)
+    assert sm_cache.has("https://a.example/sitemap.xml") is False
+    assert sm_cache.has("https://b.example/sitemap.xml") is False
+    assert sm_cache.has("https://c.example/sitemap.xml") is True
+    assert sm_cache.has("https://d.example/sitemap.xml") is True
+
+    # Full run with industry="all" replaces stale previously-mined junk keywords.
+    audited_path = tmp_path / "3_audited.json"
+    out_path = tmp_path / "3c_sitemap.json"
+    audited_path.write_text(
+        json.dumps(
+            {
+                "opportunities": [
+                    {
+                        "keyword": "yaml validator",
+                        "industry": "dev_ai",
+                        "top_domains": ["indiedev.example"],
+                        "audit": _make_v3_audit("yaml validator", verdict="BUILD").model_dump(),
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_path.write_text(
+        json.dumps({"keywords": [{"keyword": "stale blocklisted junk", "industry": "infra_dns"}]}),
+        encoding="utf-8",
+    )
+    sm_sess = MagicMock()
+    sm_sess.get.return_value = SimpleNamespace(
+        status_code=200,
+        text="<urlset><url><loc>https://indiedev.example/json-diff-checker</loc></url></urlset>",
+    )
+    res = run_sitemap_miner(
+        input_path=audited_path,
+        output_path=out_path,
+        cache_dir=tmp_path / "cache2",
+        industry="all",
+        session=sm_sess,
+        delay_sec=0.0,
+    )
+    assert [k["keyword"] for k in res["keywords"]] == ["json diff checker"]
+
+
+def test_blueprint_corrective_retry_and_exhausted_failure(tmp_path: Path) -> None:
+    """Bug-fix 6: 1 corrective retry fixes missing keyword; 2 consecutive failures raise without caching."""
+    tools = [
+        {"keyword": "dmarc checker", "industry": "infra_dns", "weakness_reasons": ["Forum #1"], "top_domains": ["reddit.com"]},
+        {"keyword": "spf validator", "industry": "infra_dns", "weakness_reasons": ["Blog #1"], "top_domains": ["blog.example"]},
+    ]
+    missing_bp = SiteBlueprint(
+        executive_summary="Missing spf validator",
+        top_recommended_hub="DNS Hub",
+        clusters=[
+            NicheCluster(
+                niche_name="DNS Hub",
+                site_concept="Static DNS tools",
+                target_audience="Sysadmins",
+                primary_rpm_tier="High",
+                monetization_strategy="Ads",
+                shared_architecture="Static HTML per tool",
+                internal_linking_strategy="Footer links",
+                tools=[
+                    BlueprintToolPlan(
+                        keyword="dmarc checker",
+                        tool_name="DMARC Checker",
+                        url_slug="/dmarc-checker",
+                        page_title="DMARC Checker",
+                        execution_type="Oracle-Backend",
+                        mvp_scope="Check DMARC",
+                        differentiator="Forum #1",
+                    )
+                ],
+            )
+        ],
+        recommended_build_order=["dmarc checker"],
+    )
+    fixed_bp = missing_bp.model_copy(deep=True)
+    fixed_bp.clusters[0].tools.append(
+        BlueprintToolPlan(
+            keyword="spf validator",
+            tool_name="SPF Validator",
+            url_slug="/spf-validator",
+            page_title="SPF Validator",
+            execution_type="Oracle-Backend",
+            mvp_scope="Validate SPF",
+            differentiator="Blog #1",
+        )
+    )
+    fixed_bp.recommended_build_order.append("spf validator")
+
+    bp_cache = DiskCache(tmp_path / "cache", namespace="blueprint")
+    retry_client = MagicMock()
+    retry_client.models.generate_content.side_effect = [
+        SimpleNamespace(parsed=missing_bp, text=""),
+        SimpleNamespace(parsed=fixed_bp, text=""),
+    ]
+    bp, from_cache = generate_site_blueprint(
+        top_tools=tools,
+        cache=bp_cache,
+        gemini_api_key="k",
+        client=retry_client,
+    )
+    assert from_cache is False
+    assert retry_client.models.generate_content.call_count == 2
+    assert "CORRECTION REQUIRED" in retry_client.models.generate_content.call_args_list[1].kwargs["contents"]
+    assert len(bp.clusters[0].tools) == 2
+    assert len(list((tmp_path / "cache" / "blueprint").glob("*.json"))) == 1
+
+
+def test_canonicalize_singularizes_izes_azes_ozes_and_wave2_merge(tmp_path: Path) -> None:
+    """Bug-fix 7 & cleanup: -izes/-azes/-ozes singularization and atomic Wave 2 upsert precedence."""
+    assert canonicalize_for_dedup("audio file sizes") == canonicalize_for_dedup("audio file size")
+    assert canonicalize_for_dedup("puzzle mazes") == "puzzle maze"
+    assert canonicalize_for_dedup("hourly dozes") == "hourly doze"
+    assert canonicalize_for_dedup("quarterly taxes") == "quarterly tax"
+    assert canonicalize_for_dedup("door buzzes") == "door buzz"
+
+    w1 = tmp_path / "3_audited.json"
+    w2 = tmp_path / "3_wave2.json"
+    w1.write_text(json.dumps({"opportunities": [{"keyword": "tool a", "audit": {"verdict": "SKIP"}}]}), encoding="utf-8")
+    w2.write_text(json.dumps({"opportunities": [{"keyword": "tool a", "audit": {"verdict": "BUILD"}}]}), encoding="utf-8")
+    merged = cli.merge_audited_opportunities(w1, w2)
+    assert merged["build_count"] == 1
+    assert merged["opportunities"][0]["audit"]["verdict"] == "BUILD"
+
 
 
 

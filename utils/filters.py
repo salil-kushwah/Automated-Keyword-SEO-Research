@@ -65,8 +65,10 @@ def _singularize_token(token: str) -> str:
     if len(token) > 4 and token.endswith("ies"):
         return token[:-3] + "y"
     if len(token) > 3 and token.endswith("es") and not token.endswith(("ss", "us", "is")):
-        # Handle "fees" -> "fee", "taxes" -> "tax" cleanly.
-        if token.endswith(("xes", "ches", "shes", "zes")):
+        # Handle "taxes" -> "tax", "buzzes" -> "buzz", while keeping "sizes" -> "size" / "fees" -> "fee".
+        if token.endswith(("xes", "ches", "shes")) or (
+            token.endswith("zes") and not token.endswith(("izes", "azes", "ozes"))
+        ):
             return token[:-2]
         return token[:-1]
     if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is")):

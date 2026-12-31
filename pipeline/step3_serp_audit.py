@@ -285,6 +285,7 @@ def apply_audit_guardrails(
         or is_nav
         or audit.google_widget_blocks_clicks
         or audit.answered_by_one_line_fact
+        or (upgraded_classes and compute_competition_score(upgraded_classes) < config.MIN_BUILD_COMPETITION_SCORE)
     ):
         verdict = "SKIP"
 
@@ -325,14 +326,9 @@ def _audit_serp_with_gemini_raw(
             raw_audit = SerpAuditResult.model_validate(cached)
             return raw_audit, apply_audit_guardrails(raw_audit, keyword), True, client
 
-    cache_key = {
-        "keyword": keyword,
-        "model": model_name,
-        "prompt_version": SERP_AUDIT_PROMPT_VERSION,
-        "serp_md5": serp_md5,
-    }
     prompt = build_serp_audit_prompt(keyword, serp_summary)
     api_key = gemini_api_key if gemini_api_key is not None else config.get_gemini_api_key()
+    used_models: list[str] = []
     raw_audit, active_client = generate_structured_json(
         prompt=prompt,
         schema=SerpAuditResult,
@@ -343,12 +339,19 @@ def _audit_serp_with_gemini_raw(
         client_factory=client_factory,
         fallback_models=fallbacks,
         exhausted_models=exhausted_models,
+        used_model_out=used_models,
     )
-
+    actual_model = used_models[0] if used_models else model_name
+    actual_cache_key = {
+        "keyword": keyword,
+        "model": actual_model,
+        "prompt_version": SERP_AUDIT_PROMPT_VERSION,
+        "serp_md5": serp_md5,
+    }
     cache.set(
-        cache_key,
+        actual_cache_key,
         raw_audit.model_dump(),
-        metadata={"model": model_name, "prompt_version": SERP_AUDIT_PROMPT_VERSION},
+        metadata={"model": actual_model, "prompt_version": SERP_AUDIT_PROMPT_VERSION},
     )
     guarded = apply_audit_guardrails(raw_audit, keyword)
     return raw_audit, guarded, False, active_client

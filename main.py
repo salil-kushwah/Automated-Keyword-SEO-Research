@@ -35,6 +35,7 @@ from pipeline.step4_cluster_export import (
     run_cluster_and_export,
 )
 from utils.cache import DiskCache, compute_md5
+from utils.storage import atomic_write_json
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -148,7 +149,7 @@ def merge_audited_opportunities(
             by_kw[kw] = opp
     for opp in wave2_data.get("opportunities", []):
         kw = str(opp.get("keyword") or "").strip().lower()
-        if kw and kw not in by_kw:
+        if kw:
             by_kw[kw] = opp
 
     merged_list = list(by_kw.values())
@@ -160,10 +161,7 @@ def merge_audited_opportunities(
         ),
         "opportunities": merged_list,
     }
-    wave1_path.parent.mkdir(parents=True, exist_ok=True)
-    wave1_path.write_text(
-        json.dumps(merged_payload, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    atomic_write_json(wave1_path, merged_payload)
     return merged_payload
 
 
@@ -426,11 +424,7 @@ def run_wave2_pipeline(industry: str = "all") -> dict[str, Any]:
         print("[Wave 2] No new deduplicated Wave 2 candidates found.")
         return {"wave2_candidates": 0}
 
-    config.WAVE2_MERGED_KEYWORDS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    config.WAVE2_MERGED_KEYWORDS_PATH.write_text(
-        json.dumps({"keywords": candidates}, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    atomic_write_json(config.WAVE2_MERGED_KEYWORDS_PATH, {"keywords": candidates})
     print(f"[Wave 2] Loaded {len(candidates)} new candidates -> running Steps 2, 3, 4...")
 
     res2 = run_trends_filter(
@@ -517,7 +511,7 @@ def run_pipeline(
 
     if "3" in steps:
         print(
-            f"[Step 3] Fetching top-5 SERPs (cap={config.MAX_SERP_CANDIDATES_PER_INDUSTRY}/industry) and auditing with Gemini..."
+            f"[Step 3] Fetching top-{config.SERPER_NUM_RESULTS} SERPs (cap={config.MAX_SERP_CANDIDATES_PER_INDUSTRY}/industry) and auditing with Gemini..."
         )
         res3 = run_serp_audit(industry=industry)
         results["step3"] = res3

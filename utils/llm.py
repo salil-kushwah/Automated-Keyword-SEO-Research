@@ -51,6 +51,7 @@ def generate_structured_json(
     client_factory: Callable[[str], Any] = default_genai_client_factory,
     fallback_models: Sequence[str] | None = None,
     exhausted_models: set[str] | None = None,
+    used_model_out: list[str] | None = None,
     max_retries: int = 3,
     backoff_base_sec: float = 5.0,
 ) -> tuple[T, Any]:
@@ -66,7 +67,11 @@ def generate_structured_json(
 
     skipped = exhausted_models if exhausted_models is not None else set()
     all_candidates = list(dict.fromkeys([model_name, *(fallback_models or [])]))
-    models_to_try = [m for m in all_candidates if m not in skipped] or all_candidates
+    models_to_try = [m for m in all_candidates if m not in skipped]
+    if not models_to_try:
+        raise RuntimeError(
+            "All configured Gemini models have exhausted their daily quota (RPD)."
+        )
     last_exc: Exception | None = None
 
     for idx, candidate_model in enumerate(models_to_try):
@@ -84,10 +89,14 @@ def generate_structured_json(
                 )
                 parsed = getattr(response, "parsed", None)
                 if isinstance(parsed, schema):
-                    return parsed, active_client
-                if isinstance(parsed, dict):
-                    return schema.model_validate(parsed), active_client
-                return schema.model_validate_json(response.text), active_client
+                    result = parsed
+                elif isinstance(parsed, dict):
+                    result = schema.model_validate(parsed)
+                else:
+                    result = schema.model_validate_json(response.text)
+                if used_model_out is not None:
+                    used_model_out.append(candidate_model)
+                return result, active_client
             except Exception as exc:  # noqa: BLE001 - retry transient Gemini quota/rate limits
                 last_exc = exc
                 if _is_daily_quota_error(exc):
@@ -95,6 +104,7 @@ def generate_structured_json(
                         exhausted_models.add(candidate_model)
                     if has_next_model:
                         break
+                    raise
                 if not _is_retryable_gemini_error(exc):
                     raise
                 if attempt >= max_retries:

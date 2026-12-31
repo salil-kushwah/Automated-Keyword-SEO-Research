@@ -82,16 +82,37 @@ def merge_duplicate_opportunities(
     if n <= 1:
         return [dict(item, variants=list(item.get("variants") or [])) for item in opportunities]
 
-    def _keep_rank(rec: dict[str, Any]) -> tuple[float, float, int, str]:
-        norm = rec.get("normalized_interest")
-        cross = rec.get("cross_industry_interest")
-        is_build = 1 if rec.get("audit", {}).get("verdict") == "BUILD" else 0
-        return (
-            float(norm) if norm is not None else -1.0,
-            float(cross) if cross is not None else -1.0,
-            is_build,
-            str(rec.get("keyword") or ""),
-        )
+    def _keep_rank(rec: dict[str, Any]) -> tuple[int, float, float, str]:
+        kw_str = str(rec.get("keyword") or "")
+        demand_status = rec.get("demand_status")
+        norm_raw = rec.get("normalized_interest")
+        if norm_raw is None and demand_status != "unknown":
+            norm_raw = rec.get("avg_interest")
+        norm_val = float(norm_raw) if norm_raw is not None else None
+
+        cross_raw = rec.get("cross_industry_interest")
+        if cross_raw is None and norm_val is not None and demand_status != "unknown" and "cross_industry_interest" not in rec:
+            cross_raw = norm_val
+        cross_val = float(cross_raw) if cross_raw is not None else None
+
+        audit = rec.get("audit")
+        if isinstance(audit, dict) and audit:
+            comp_score = _resolve_competition_score(audit)
+            verdict, _, _ = _evaluate_verdict(
+                kw_str,
+                audit,
+                norm_val,
+                cross_val,
+                demand_status=demand_status,
+                competition_score=comp_score,
+            )
+            priority = {"BUILD": 3, "LOW_DEMAND": 2, "UNKNOWN_DEMAND": 1, "SKIP": 0}.get(verdict, 0)
+        else:
+            priority = 0 if has_stale_year(kw_str) else 3
+
+        primary_demand = cross_val if cross_val is not None else (norm_val if norm_val is not None else -1.0)
+        norm_tie = norm_val if norm_val is not None else -1.0
+        return (priority, primary_demand, norm_tie, kw_str)
 
     def _extract_urls(rec: dict[str, Any]) -> set[str]:
         raw_results = rec.get("organic_results") or []
@@ -249,8 +270,9 @@ def _evaluate_verdict(
     normalized_interest: float | None,
     cross_industry_interest: float | None,
     demand_status: str | None = None,
+    competition_score: float | None = None,
 ) -> tuple[str, bool, list[str]]:
-    """Apply stale-year, navigational force-skips, UNKNOWN_DEMAND, and MIN_BUILD_INTEREST."""
+    """Apply stale-year, navigational force-skips, competition floor, UNKNOWN_DEMAND, and MIN_BUILD_INTEREST."""
     kw_lower = keyword.strip().lower()
     is_nav = bool(audit.get("is_navigational", False))
     verdict = str(audit.get("verdict", "SKIP"))
@@ -260,16 +282,20 @@ def _evaluate_verdict(
         is_nav = True
         verdict = "SKIP"
 
+    too_strong = competition_score is not None and competition_score < config.MIN_BUILD_COMPETITION_SCORE
     if (
         has_stale_year(keyword)
         or not bool(audit.get("has_clear_tool_intent", True))
         or is_nav
         or bool(audit.get("google_widget_blocks_clicks", False))
         or bool(audit.get("answered_by_one_line_fact", False))
+        or (verdict == "BUILD" and too_strong)
     ):
         verdict = "SKIP"
         if has_stale_year(keyword) and "Stale year in keyword" not in reasons:
             reasons.append("Stale year in keyword")
+        if too_strong and "Competition too strong (< MIN_BUILD_COMPETITION_SCORE)" not in reasons:
+            reasons.append("Competition too strong (< MIN_BUILD_COMPETITION_SCORE)")
 
     if verdict == "BUILD":
         if (
@@ -342,7 +368,12 @@ def rank_opportunities_dataframe(opportunities: list[dict[str, Any]]) -> pd.Data
 
         comp_score = _resolve_competition_score(audit)
         verdict, is_nav, reasons = _evaluate_verdict(
-            keyword, audit, norm_val, cross_val, demand_status=demand_status
+            keyword,
+            audit,
+            norm_val,
+            cross_val,
+            demand_status=demand_status,
+            competition_score=comp_score,
         )
         rpm_tier = (
             config.get_industry_rpm_tier(industry)
@@ -483,7 +514,8 @@ def generate_site_blueprint(
 
     prompt = build_blueprint_prompt(top_tools)
     api_key = gemini_api_key if gemini_api_key is not None else config.get_gemini_api_key()
-    blueprint, _ = generate_structured_json(
+    used_models: list[str] = []
+    blueprint, active_client = generate_structured_json(
         prompt=prompt,
         schema=SiteBlueprint,
         model_name=model_name,
@@ -492,18 +524,40 @@ def generate_site_blueprint(
         client=client,
         client_factory=client_factory,
         fallback_models=config.GEMINI_FALLBACK_MODELS,
+        used_model_out=used_models,
     )
 
-    validate_blueprint_tools(blueprint, top_tools)
+    try:
+        validate_blueprint_tools(blueprint, top_tools)
+    except BlueprintValidationError as first_err:
+        retry_prompt = (
+            f"{prompt}\n\n"
+            f"CORRECTION REQUIRED: Your previous response failed 1-to-1 tool validation ({first_err}). "
+            "Return a corrected blueprint containing EVERY input keyword EXACTLY ONCE with no omissions, duplicates, or extra keywords."
+        )
+        used_models.clear()
+        blueprint, active_client = generate_structured_json(
+            prompt=retry_prompt,
+            schema=SiteBlueprint,
+            model_name=model_name,
+            temperature=0.1,
+            api_key=api_key,
+            client=active_client,
+            client_factory=client_factory,
+            fallback_models=config.GEMINI_FALLBACK_MODELS,
+            used_model_out=used_models,
+        )
+        validate_blueprint_tools(blueprint, top_tools)
 
+    actual_model = used_models[-1] if used_models else model_name
     cache.set(
         {
-            "model": model_name,
+            "model": actual_model,
             "prompt_version": BLUEPRINT_PROMPT_VERSION,
             "tools_md5": payload_md5,
         },
         blueprint.model_dump(),
-        metadata={"model": model_name, "prompt_version": BLUEPRINT_PROMPT_VERSION},
+        metadata={"model": actual_model, "prompt_version": BLUEPRINT_PROMPT_VERSION},
     )
     return blueprint, False
 
