@@ -9,6 +9,30 @@ from functools import lru_cache
 import config
 
 _YEAR_TOKEN_RE = re.compile(r"\b(20\d{2})\b")
+_TAX_KEYWORD_RE = re.compile(
+    r"\b(?:tax|taxes|irs|1099|w-?2|w-?4|fica|taxable|withholding)\b",
+    flags=re.IGNORECASE,
+)
+_TRAILING_UNIT_RE = re.compile(
+    r"^(?:\s*-\s*|\s+)(?:sq\s+)?([a-z]+)\b",
+    flags=re.IGNORECASE,
+)
+_UNIT_TOKENS: set[str] = {
+    "watt", "watts", "kw", "mw", "kwh", "wh", "mah", "ah",
+    "volt", "volts", "amp", "amps", "hz", "khz", "mhz", "ghz",
+    "ohm", "ohms", "joule", "joules", "cal", "kcal", "btu",
+    "px", "pixel", "pixels", "dpi", "ppi", "rem", "em", "pt",
+    "mm", "cm", "km", "ft", "yd", "mi", "inch", "inches", "foot", "feet",
+    "yard", "yards", "mile", "miles", "sqft", "lb", "lbs", "pound", "pounds",
+    "oz", "ounce", "ounces", "kg", "mg", "gram", "grams", "ton", "tons",
+    "ml", "gal", "gallon", "gallons", "liter", "liters", "litre", "litres",
+    "fps", "kbps", "mbps", "gbps", "kb", "mb", "gb", "tb", "byte", "bytes",
+    "bit", "bits", "rpm", "lumen", "lumens", "kelvin", "lux", "db",
+    "ms", "sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes",
+    "hr", "hrs", "hour", "hours", "day", "days",
+    "token", "tokens", "word", "words", "char", "chars", "character", "characters",
+    "ppm", "psi", "kpa", "mpa", "bar", "cfm", "gpm",
+}
 _FILLER_TOKENS: set[str] = {
     "a",
     "an",
@@ -51,12 +75,23 @@ def get_current_year() -> int:
 
 
 def has_stale_year(text: str, current_year: int | None = None) -> bool:
-    """Return True if `text` contains a 4-digit 20xx year older than `current_year`."""
+    """Return True if `text` contains a stale 4-digit 20xx year.
+
+    Allows `current_year - 1` for tax-related keywords (for prior-year filing season)
+    and ignores 4-digit numbers immediately followed by measurement units (e.g. `2000 watt`).
+    """
     if not text:
         return False
     year_limit = current_year if current_year is not None else get_current_year()
-    for match in _YEAR_TOKEN_RE.findall(text):
-        if int(match) < year_limit:
+    min_allowed_year = year_limit - 1 if _TAX_KEYWORD_RE.search(text) else year_limit
+
+    for match in _YEAR_TOKEN_RE.finditer(text):
+        trailing = _TRAILING_UNIT_RE.match(text[match.end() :])
+        if trailing:
+            unit = trailing.group(1).lower()
+            if unit in _UNIT_TOKENS:
+                continue
+        if int(match.group(1)) < min_allowed_year:
             return True
     return False
 

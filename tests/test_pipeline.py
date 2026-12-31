@@ -1519,11 +1519,21 @@ def test_low_demand_stale_year_and_industry_rpm_tier(
 
     injected_year = 2030
     monkeypatch.setattr(filters_mod, "get_current_year", lambda: injected_year)
-    assert has_stale_year(f"tax calculator {injected_year - 1}") is True
+    # Tax keywords allow previous year (filing season), while older years and non-tax previous years remain stale.
+    assert has_stale_year(f"tax calculator {injected_year - 1}") is False
+    assert has_stale_year(f"tax calculator {injected_year - 2}") is True
+    assert has_stale_year(f"fee calculator {injected_year - 1}") is True
     assert has_stale_year(f"tax calculator {injected_year}") is False
     assert has_stale_year(f"tax calculator {injected_year + 1}") is False
-    assert has_stale_year("tax calculator 2026", current_year=2027) is True
+    assert has_stale_year("tax calculator 2026", current_year=2027) is False
+    assert has_stale_year("tax calculator 2025", current_year=2027) is True
     assert has_stale_year("tax calculator 2026", current_year=2026) is False
+    # Numbers followed by measurement units are not treated as stale years.
+    assert has_stale_year("2000 watt solar generator", current_year=2027) is False
+    assert has_stale_year("2000-watt inverter calculator", current_year=2027) is False
+    assert has_stale_year("2048 px image converter", current_year=2027) is False
+    assert has_stale_year("2000 watt solar generator 2024", current_year=2027) is True
+    assert has_stale_year("2024 w-2 tax calculator", current_year=2027) is True
 
     audited_path = tmp_path / "3_audited.json"
     csv_path = tmp_path / "winning_tools.csv"
@@ -1574,7 +1584,8 @@ def test_low_demand_stale_year_and_industry_rpm_tier(
                     _opp("weak cross calc", "dev_ai", 80.0, 4.9),
                     # Unmeasured / unreliable anchor -> UNKNOWN_DEMAND (not LOW_DEMAND)!
                     _opp("unmeasured calc", "fintech_freelance", None, None, demand_status="unknown"),
-                    _opp(f"quarterly tax calculator {injected_year - 1}", "fintech_freelance", 80.0, 80.0),
+                    _opp(f"quarterly tax calculator {injected_year - 2}", "fintech_freelance", 80.0, 80.0),
+                    _opp(f"fee calculator {injected_year - 1}", "fintech_freelance", 80.0, 80.0),
                 ]
             }
         ),
@@ -1625,7 +1636,8 @@ def test_low_demand_stale_year_and_industry_rpm_tier(
     assert verdicts["audio bitrate calc"] == "BUILD"
     assert verdicts["weak cross calc"] == "LOW_DEMAND"
     assert verdicts["unmeasured calc"] == "UNKNOWN_DEMAND"
-    assert verdicts[f"quarterly tax calculator {injected_year - 1}"] == "SKIP"
+    assert verdicts[f"quarterly tax calculator {injected_year - 2}"] == "SKIP"
+    assert verdicts[f"fee calculator {injected_year - 1}"] == "SKIP"
     # audio_video uses configured Low even though dev_ai uses High.
     assert rpms["audio bitrate calc"] == "Low"
     assert rpms["weak cross calc"] == "High"
