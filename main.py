@@ -57,6 +57,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to a Google Keyword Planner CSV/TSV export (imports monthly searches & CPC into data/gkp_keywords.json).",
     )
     parser.add_argument(
+        "--gkp-fx-to-usd",
+        type=float,
+        default=None,
+        help="Optional FX multiplier to convert non-USD GKP CPC values (e.g. INR -> USD) into normalized CPC value points.",
+    )
+    parser.add_argument(
         "--trends-csv",
         type=Path,
         default=None,
@@ -528,6 +534,7 @@ def run_pipeline(
     wave2: bool = False,
     dry_run: bool = False,
     gkp_csv: Path | None = None,
+    gkp_fx_to_usd: float | None = None,
     trends_csv: Path | None = None,
     country: str | None = None,
     language: str | None = None,
@@ -641,7 +648,11 @@ def run_pipeline(
 
     if "4" in steps:
         print(f"[Step 4] Ranking opportunities and generating {config.TOP_BLUEPRINT_COUNT}-tool site blueprint...")
-        res4 = run_cluster_and_export(industry=industry)
+        res4 = (
+            run_cluster_and_export(industry=industry, gkp_fx_to_usd=gkp_fx_to_usd)
+            if gkp_fx_to_usd is not None
+            else run_cluster_and_export(industry=industry)
+        )
         results["step4"] = res4
         print(
             f"[Step 4] Done: ranked={res4['total_ranked']} ({res4['total_build']} BUILD) -> {res4['csv_path']} | "
@@ -662,6 +673,7 @@ def main(argv: list[str] | None = None) -> int:
             wave2=args.wave2,
             dry_run=args.dry_run,
             gkp_csv=args.gkp_csv,
+            gkp_fx_to_usd=args.gkp_fx_to_usd,
             trends_csv=args.trends_csv,
             country=args.country,
             language=args.language,

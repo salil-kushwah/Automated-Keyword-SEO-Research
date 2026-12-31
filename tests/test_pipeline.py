@@ -4146,6 +4146,91 @@ def test_gemini_multi_key_failover_from_api_keys_file(
     assert "Switching to backup API key #2" in captured.out
 
 
+def test_gkp_free_tier_bucket_midpoints_and_non_usd_currency_handling(tmp_path: Path) -> None:
+    """Detect free-tier GKP bucket midpoints via blank Searches: columns and never treat INR CPC as USD."""
+    from utils.keyword_planner import parse_gkp_csv
+
+    gkp_tsv = tmp_path / "Keyword Stats real.csv"
+    gkp_tsv.write_text(
+        "\n".join(
+            [
+                "Keyword Stats 2026-12-31 at 14_32_44",
+                "1 December 2022 - 30 November 2026",
+                "Keyword\tCurrency\tSegmentation\tAvg. monthly searches\tTop of page bid (low range)\tTop of page bid (high range)\tSearches: Dec 2022\tSearches: Nov 2026",
+                "\t\tAll\t60550.0\t\t\t\t",
+                "\t\tUnited States\t60550.0\t\t\t\t",
+                "board foot calculator\tINR\t\t50000.0\t1.15\t18.05\t\t",
+                "meta tag checker\tINR\t\t500.0\t202.69\t799.30\t\t",
+                "delay time check\tINR\t\t\t\t\t\t",
+                "exact nonbucket tool\tUSD\t\t1200\t2.00\t4.00\t1100\t1300",
+            ]
+        ),
+        encoding="utf-16",
+    )
+
+    parsed = parse_gkp_csv(gkp_tsv)
+    assert "" not in parsed
+    assert parsed["board foot calculator"]["monthly_searches"] == 50_000
+    assert parsed["board foot calculator"]["monthly_searches_is_range"] is True
+    assert parsed["board foot calculator"]["monthly_searches_min"] == 10_000
+    assert parsed["board foot calculator"]["monthly_searches_max"] == 100_000
+    assert parsed["board foot calculator"]["currency"] == "INR"
+    assert parsed["board foot calculator"]["cpc"] == pytest.approx(9.60)
+    assert parsed["delay time check"]["monthly_searches"] is None
+    assert parsed["exact nonbucket tool"]["monthly_searches_is_range"] is False
+
+    opps = [
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "board foot calculator",
+            "industry": "trades_diy",
+            "normalized_interest": 2.7,
+            "cross_industry_interest": 29.03,
+            "trend_slope": "stable",
+            "audit": _make_v3_audit("board foot calculator", verdict="BUILD").model_dump(),
+        },
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "meta tag checker",
+            "industry": "marketing_seo",
+            "normalized_interest": 10.81,
+            "cross_industry_interest": 5.31,
+            "trend_slope": "stable",
+            "audit": _make_v3_audit("meta tag checker", verdict="BUILD").model_dump(),
+        },
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "delay time check",
+            "industry": "audio_video",
+            "normalized_interest": 7.89,
+            "cross_industry_interest": 5.58,
+            "trend_slope": "stable",
+            "audit": _make_v3_audit("delay time check", verdict="BUILD").model_dump(),
+        },
+    ]
+
+    # Without FX rate: INR is never scored as USD ($) or given fake 5/5 value points.
+    df_unconv = rank_opportunities_dataframe(opps, gkp_data=parsed)
+    by_kw = df_unconv.set_index("keyword").to_dict(orient="index")
+    assert by_kw["board foot calculator"]["verdict"] == "BUILD"
+    assert by_kw["board foot calculator"]["demand_source"] == "gkp_range"
+    assert by_kw["board foot calculator"]["currency"] == "INR"
+    assert by_kw["board foot calculator"]["value_source"] == "google_keyword_planner_cpc_inr_unconverted"
+    assert by_kw["board foot calculator"]["value_points"] == 0.0
+    assert "$" not in by_kw["board foot calculator"]["reason"]
+    assert "9.60 INR" in by_kw["board foot calculator"]["estimated_rpm_tier"]
+    assert by_kw["board foot calculator"]["confidence"] == "medium"
+    assert by_kw["delay time check"]["verdict"] == "CANDIDATE"
+
+    # With explicit user FX rate: converts INR -> USD cleanly (9.60 INR ~ $0.11 vs 501.00 INR ~ $5.86).
+    df_conv = rank_opportunities_dataframe(opps, gkp_data=parsed, gkp_fx_to_usd=0.0117)
+    by_conv = df_conv.set_index("keyword").to_dict(orient="index")
+    assert by_conv["board foot calculator"]["value_points"] < 0.25
+    assert by_conv["meta tag checker"]["value_points"] == 5.0
+    assert by_conv["meta tag checker"]["value_source"] == "google_keyword_planner_cpc_converted"
+
+
+
 
 
 

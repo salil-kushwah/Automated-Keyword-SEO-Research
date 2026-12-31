@@ -591,8 +591,17 @@ TREND_POINTS: dict[str, float] = {
 }
 
 
-def compute_cpc_value_points(cpc: float | None) -> float:
-    """Return 0..VALUE_MAX_POINTS from real CPC, or 0.0 when CPC is absent."""
+def _is_usd_currency(currency: str | None) -> bool:
+    clean = (currency or "").strip().upper()
+    return clean in {"", "USD", "$", "US$"}
+
+
+def compute_cpc_value_points(
+    cpc: float | None,
+    currency: str | None = "USD",
+    fx_to_usd: float | None = None,
+) -> float:
+    """Return 0..VALUE_MAX_POINTS from real USD (or FX-converted) CPC, or 0.0 otherwise."""
     if cpc is None:
         return 0.0
     try:
@@ -601,11 +610,21 @@ def compute_cpc_value_points(cpc: float | None) -> float:
         return 0.0
     if val != val or val <= 0:  # NaN or <= 0
         return 0.0
-    return round(min(VALUE_MAX_POINTS, (val / CPC_FULL_SCORE_USD) * VALUE_MAX_POINTS), 2)
+    if _is_usd_currency(currency):
+        usd_val = val
+    elif fx_to_usd is not None and fx_to_usd > 0:
+        usd_val = val * float(fx_to_usd)
+    else:
+        return 0.0
+    return round(min(VALUE_MAX_POINTS, (usd_val / CPC_FULL_SCORE_USD) * VALUE_MAX_POINTS), 2)
 
 
-def classify_cpc_value_tier(cpc: float | None) -> str:
-    """Return CPC-derived value label or `'assumed'` when no real CPC exists."""
+def classify_cpc_value_tier(
+    cpc: float | None,
+    currency: str | None = "USD",
+    fx_to_usd: float | None = None,
+) -> str:
+    """Return CPC-derived value label with accurate currency or `'assumed'` when absent."""
     if cpc is None:
         return "assumed"
     try:
@@ -614,11 +633,23 @@ def classify_cpc_value_tier(cpc: float | None) -> str:
         return "assumed"
     if val != val or val < 0:
         return "assumed"
-    if val >= 3.0:
-        return f"CPC ${val:.2f} (High)"
-    if val >= 1.0:
-        return f"CPC ${val:.2f} (Medium)"
-    return f"CPC ${val:.2f} (Low)"
+    curr = (currency or "").strip().upper()
+    if _is_usd_currency(curr):
+        if val >= 3.0:
+            return f"CPC ${val:.2f} (High)"
+        if val >= 1.0:
+            return f"CPC ${val:.2f} (Medium)"
+        return f"CPC ${val:.2f} (Low)"
+    if fx_to_usd is not None and fx_to_usd > 0:
+        usd_val = val * float(fx_to_usd)
+        if usd_val >= 3.0:
+            tier = "High"
+        elif usd_val >= 1.0:
+            tier = "Medium"
+        else:
+            tier = "Low"
+        return f"CPC {val:.2f} {curr} (~${usd_val:.2f} USD, {tier})"
+    return f"CPC {val:.2f} {curr} (unconverted)"
 
 
 def resolve_locale(

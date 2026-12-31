@@ -420,13 +420,22 @@ def _format_one_line_reason(
     cross_val: float | None,
     norm_val: float | None,
     cpc_val: float | None,
+    currency: str = "",
     reasons: list[str],
     needs_review: bool,
     review_reasons: list[str],
 ) -> str:
     """Format a concise single-line explanation of verdict, metrics, and any review flag."""
     demand_metric = cross_val if cross_val is not None else norm_val
-    cpc_note = f"CPC ${cpc_val:.2f}" if cpc_val is not None else "CPC assumed (0 pts)"
+    curr_clean = (currency or "").strip().upper()
+    if cpc_val is not None:
+        cpc_note = (
+            f"CPC ${cpc_val:.2f}"
+            if curr_clean in {"", "USD", "$", "US$"}
+            else f"CPC {cpc_val:.2f} {curr_clean}"
+        )
+    else:
+        cpc_note = "CPC assumed (0 pts)"
     detail = ""
     for r in reasons:
         clean_r = _sanitize_single_line(r)
@@ -466,6 +475,8 @@ def compute_score_breakdown(
     row: dict[str, Any],
     build_demands: list[float] | None = None,
     candidate_demands: list[float] | None = None,
+    *,
+    gkp_fx_to_usd: float | None = None,
 ) -> dict[str, float]:
     """Compute itemized 0-100 score breakdown: 45 comp + 45 demand + 5 trend + 5 value."""
     comp = row.get("competition_score")
@@ -503,12 +514,15 @@ def compute_score_breakdown(
     trend_points = round(float(config.TREND_POINTS.get(trend_slope, 0.0)), 2)
 
     cpc_raw = row.get("cpc")
+    curr_raw = str(row.get("currency") or "USD")
     value_points = round(
         float(
             config.compute_cpc_value_points(
                 None
                 if (cpc_raw is None or (isinstance(cpc_raw, float) and math.isnan(cpc_raw)))
-                else float(cpc_raw)
+                else float(cpc_raw),
+                currency=curr_raw,
+                fx_to_usd=gkp_fx_to_usd,
             )
         ),
         2,
@@ -592,6 +606,7 @@ def rank_opportunities_dataframe(
     expected_schema_version: int | None = config.DATA_SCHEMA_VERSION,
     gkp_data: dict[str, dict[str, Any]] | None = None,
     gkp_path: Path | None = None,
+    gkp_fx_to_usd: float | None = None,
 ) -> pd.DataFrame:
     """Deduplicate, exclude outdated schema rows, percentile-score, and rank opportunities."""
     columns = [
@@ -615,6 +630,7 @@ def rank_opportunities_dataframe(
         "monthly_searches",
         "demand_source",
         "cpc",
+        "currency",
         "value_source",
         "estimated_rpm_tier",
         "execution_type",
@@ -685,6 +701,7 @@ def rank_opportunities_dataframe(
         monthly_val = int(monthly_raw) if monthly_raw is not None else None
         cpc_raw = item.get("cpc")
         cpc_val = float(cpc_raw) if cpc_raw is not None else None
+        currency_str = str(item.get("currency") or "").strip().upper()
 
         raw_demand_src = str(item.get("demand_source") or "")
         if monthly_val is not None:
@@ -709,9 +726,20 @@ def rank_opportunities_dataframe(
             top_domains=_extract_item_domains(item, audit),
         )
         if cpc_val is not None:
-            rpm_tier = config.classify_cpc_value_tier(cpc_val)
-            value_source = "google_keyword_planner_cpc"
+            eff_currency = currency_str or "USD"
+            rpm_tier = config.classify_cpc_value_tier(
+                cpc_val,
+                currency=eff_currency,
+                fx_to_usd=gkp_fx_to_usd,
+            )
+            if eff_currency in {"USD", "$", "US$"}:
+                value_source = "google_keyword_planner_cpc"
+            elif gkp_fx_to_usd is not None and gkp_fx_to_usd > 0:
+                value_source = "google_keyword_planner_cpc_converted"
+            else:
+                value_source = f"google_keyword_planner_cpc_{eff_currency.lower()}_unconverted"
         else:
+            eff_currency = currency_str
             rpm_tier = "assumed"
             value_source = "assumed"
 
@@ -758,6 +786,7 @@ def rank_opportunities_dataframe(
             cross_val=cross_val,
             norm_val=norm_val,
             cpc_val=cpc_val,
+            currency=eff_currency,
             reasons=reasons,
             needs_review=needs_review_flag,
             review_reasons=merged_review_reasons,
@@ -776,6 +805,7 @@ def rank_opportunities_dataframe(
             "comp_source": comp_source,
             "monthly_searches": monthly_val,
             "cpc": cpc_val,
+            "currency": eff_currency,
             "demand_source": demand_source,
             "value_source": value_source,
             "estimated_rpm_tier": rpm_tier,
@@ -822,6 +852,7 @@ def rank_opportunities_dataframe(
                 flat,
                 build_demands=sorted_build_demands,
                 candidate_demands=sorted_candidate_demands,
+                gkp_fx_to_usd=gkp_fx_to_usd,
             )
         )
 
@@ -1105,6 +1136,7 @@ def run_cluster_and_export(
     genai_client_factory: Callable[[str], Any] = default_genai_client_factory,
     gkp_path: Path | None = None,
     gkp_data: dict[str, dict[str, Any]] | None = None,
+    gkp_fx_to_usd: float | None = None,
 ) -> dict[str, Any]:
     """Run Stage 4 deduplication, ranking, CSV export, and validated blueprint generation.
 
@@ -1131,6 +1163,7 @@ def run_cluster_and_export(
         expected_schema_version=config.DATA_SCHEMA_VERSION,
         gkp_data=gkp_data,
         gkp_path=gkp_path,
+        gkp_fx_to_usd=gkp_fx_to_usd,
     )
 
     csv_file.parent.mkdir(parents=True, exist_ok=True)

@@ -36,6 +36,15 @@ _CPC_LOW_HEADERS = {"top of page bid (low range)", "low top of page bid", "cpc_l
 _CPC_HIGH_HEADERS = {"top of page bid (high range)", "high top of page bid", "cpc_high"}
 _CURRENCY_HEADERS = {"currency"}
 _COMP_HEADERS = {"competition", "competition (indexed value)"}
+_FREE_TIER_BUCKET_BOUNDS: dict[int, tuple[int, int]] = {
+    5: (0, 10),
+    50: (10, 100),
+    500: (100, 1_000),
+    5_000: (1_000, 10_000),
+    50_000: (10_000, 100_000),
+    500_000: (100_000, 1_000_000),
+    5_000_000: (1_000_000, 10_000_000),
+}
 
 
 def _decode_text_file(path: Path) -> str:
@@ -161,6 +170,9 @@ def parse_gkp_csv(csv_path: Path) -> dict[str, dict[str, Any]]:
     high_col = _pick_col(_CPC_HIGH_HEADERS)
     curr_col = _pick_col(_CURRENCY_HEADERS)
     comp_col = _pick_col(_COMP_HEADERS)
+    month_cols = [
+        col for col in reader.fieldnames if col is not None and col.strip().lower().startswith("searches:")
+    ]
 
     if kw_col is None:
         raise ValueError("Keyword column missing from Google Keyword Planner CSV.")
@@ -174,6 +186,17 @@ def parse_gkp_csv(csv_path: Path) -> dict[str, dict[str, Any]]:
         vol, vol_min, vol_max, is_range = parse_monthly_searches(
             row.get(vol_col) if vol_col else None
         )
+        # Free Google Ads accounts export range midpoints (50, 500, 5000, 50000...)
+        # while leaving every `Searches: <Month>` column blank.
+        if (
+            vol is not None
+            and not is_range
+            and month_cols
+            and all(not str(row.get(mc) or "").strip() for mc in month_cols)
+            and vol in _FREE_TIER_BUCKET_BOUNDS
+        ):
+            is_range = True
+            vol_min, vol_max = _FREE_TIER_BUCKET_BOUNDS[vol]
         direct_cpc = parse_cpc_value(row.get(cpc_col) if cpc_col else None)
         cpc_low = parse_cpc_value(row.get(low_col) if low_col else None)
         cpc_high = parse_cpc_value(row.get(high_col) if high_col else None)
