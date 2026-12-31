@@ -17,6 +17,7 @@ import config
 from pipeline.step3_serp_audit import compute_competition_score
 from utils.cache import DiskCache, compute_md5
 from utils.filters import canonicalize_for_dedup, has_stale_year
+from utils.keyword_planner import load_gkp_metrics
 from utils.llm import default_genai_client_factory, generate_structured_json
 from utils.storage import filter_compatible_records
 
@@ -70,6 +71,30 @@ def _normalize_url_for_dedup(url: str) -> str:
     return f"{host}{path}"
 
 
+def _attach_gkp_metrics(
+    opportunities: list[dict[str, Any]],
+    gkp_lookup: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attach imported Google Keyword Planner metrics to matching opportunity records."""
+    if not gkp_lookup:
+        return [dict(item) for item in opportunities]
+    enriched: list[dict[str, Any]] = []
+    for item in opportunities:
+        copy = dict(item)
+        kw = str(copy.get("keyword") or "").strip().lower()
+        gkp_row = gkp_lookup.get(kw)
+        if gkp_row:
+            if copy.get("monthly_searches") is None and gkp_row.get("monthly_searches") is not None:
+                copy["monthly_searches"] = gkp_row["monthly_searches"]
+                copy["monthly_searches_is_range"] = bool(gkp_row.get("monthly_searches_is_range", False))
+            if copy.get("cpc") is None and gkp_row.get("cpc") is not None:
+                copy["cpc"] = gkp_row["cpc"]
+            if gkp_row.get("currency") and not copy.get("currency"):
+                copy["currency"] = gkp_row["currency"]
+        enriched.append(copy)
+    return enriched
+
+
 def merge_duplicate_opportunities(
     opportunities: list[dict[str, Any]],
     url_overlap_threshold: int = 3,
@@ -95,6 +120,7 @@ def merge_duplicate_opportunities(
         if cross_raw is None and norm_val is not None and demand_status != "unknown" and "cross_industry_interest" not in rec:
             cross_raw = norm_val
         cross_val = float(cross_raw) if cross_raw is not None else None
+        monthly_searches = int(rec["monthly_searches"]) if rec.get("monthly_searches") is not None else None
 
         audit = rec.get("audit")
         if isinstance(audit, dict) and audit:
@@ -106,12 +132,23 @@ def merge_duplicate_opportunities(
                 cross_val,
                 demand_status=demand_status,
                 competition_score=comp_score,
+                monthly_searches=monthly_searches,
             )
-            priority = {"BUILD": 3, "LOW_DEMAND": 2, "UNKNOWN_DEMAND": 1, "SKIP": 0}.get(verdict, 0)
+            priority = {
+                "BUILD": 4,
+                "CANDIDATE": 3,
+                "LOW_DEMAND": 2,
+                "UNKNOWN_DEMAND": 1,
+                "SKIP": 0,
+            }.get(verdict, 0)
         else:
             priority = 0 if has_stale_year(kw_str) else 3
 
-        primary_demand = cross_val if cross_val is not None else (norm_val if norm_val is not None else -1.0)
+        primary_demand = (
+            float(monthly_searches)
+            if monthly_searches is not None
+            else (cross_val if cross_val is not None else (norm_val if norm_val is not None else -1.0))
+        )
         norm_tie = norm_val if norm_val is not None else -1.0
         return (priority, primary_demand, norm_tie, kw_str)
 
@@ -199,25 +236,25 @@ def _resolve_competition_score(audit: dict[str, Any]) -> float:
 def _compute_percentile_demand_points(
     demand_val: float | None,
     verdict: str,
-    sorted_build_demands: list[float] | None,
+    sorted_cohort_demands: list[float] | None,
 ) -> float:
-    """Score demand strictly by percentile rank among BUILD candidates (0..45, uncapped)."""
+    """Score demand strictly by percentile rank within its cohort (0..45, uncapped)."""
     if demand_val is None or (isinstance(demand_val, float) and math.isnan(demand_val)):
         return 0.0
     if verdict == "UNKNOWN_DEMAND":
         return 0.0
 
-    if not sorted_build_demands:
+    if not sorted_cohort_demands:
         # Standalone single-row fallback when invoked directly without cohort context.
-        return config.DEMAND_MAX_POINTS if verdict == "BUILD" else 0.0
+        return config.DEMAND_MAX_POINTS if verdict in {"BUILD", "CANDIDATE"} else 0.0
 
-    n = len(sorted_build_demands)
+    n = len(sorted_cohort_demands)
     val = float(demand_val)
-    less = bisect_left(sorted_build_demands, val)
-    right = bisect_right(sorted_build_demands, val)
+    less = bisect_left(sorted_cohort_demands, val)
+    right = bisect_right(sorted_cohort_demands, val)
     eq = right - less
 
-    if verdict == "BUILD":
+    if verdict in {"BUILD", "CANDIDATE"}:
         if n <= 1:
             pct = 1.0
         else:
@@ -231,29 +268,39 @@ def _compute_percentile_demand_points(
 def compute_composite_score(
     row: dict[str, Any],
     build_demands: list[float] | None = None,
+    candidate_demands: list[float] | None = None,
 ) -> float:
-    """Compute rebalanced 0-100 score: 45 competition + 45 BUILD percentile demand + 5 trend + 5 RPM."""
+    """Compute rebalanced 0-100 score: 45 competition + 45 percentile demand + 5 trend + 5 value."""
     comp = row.get("competition_score")
     if comp is None:
         comp = row.get("weak_serp_score", 0.0)
     comp_val = max(0.0, min(10.0, float(comp)))
     comp_points = (comp_val / 10.0) * config.COMPETITION_MAX_POINTS
 
-    demand_raw = row.get("cross_industry_interest")
-    if demand_raw is None and row.get("verdict") != "UNKNOWN_DEMAND":
-        demand_raw = row.get("normalized_interest")
-    if demand_raw is None and row.get("verdict") != "UNKNOWN_DEMAND":
-        demand_raw = row.get("avg_interest")
+    verdict = str(row.get("verdict", "BUILD"))
+    monthly_raw = row.get("monthly_searches")
+    has_gkp = monthly_raw is not None and not (isinstance(monthly_raw, float) and math.isnan(monthly_raw))
 
-    demand_float = (
-        None
-        if (demand_raw is None or (isinstance(demand_raw, float) and math.isnan(demand_raw)))
-        else max(0.0, float(demand_raw))
-    )
+    if has_gkp:
+        demand_float: float | None = max(0.0, float(monthly_raw))
+        cohort = build_demands
+    else:
+        demand_raw = row.get("cross_industry_interest")
+        if demand_raw is None and verdict != "UNKNOWN_DEMAND":
+            demand_raw = row.get("normalized_interest")
+        if demand_raw is None and verdict != "UNKNOWN_DEMAND":
+            demand_raw = row.get("avg_interest")
+        demand_float = (
+            None
+            if (demand_raw is None or (isinstance(demand_raw, float) and math.isnan(demand_raw)))
+            else max(0.0, float(demand_raw))
+        )
+        cohort = candidate_demands if candidate_demands is not None else build_demands
+
     demand_points = _compute_percentile_demand_points(
         demand_float,
-        str(row.get("verdict", "BUILD")),
-        build_demands,
+        verdict,
+        cohort,
     )
 
     trend_slope = str(row.get("trend_slope", "unknown"))
@@ -272,11 +319,13 @@ def _evaluate_verdict(
     cross_industry_interest: float | None,
     demand_status: str | None = None,
     competition_score: float | None = None,
+    monthly_searches: int | None = None,
 ) -> tuple[str, bool, list[str]]:
-    """Apply stale-year, navigational force-skips, competition floor, UNKNOWN_DEMAND, and MIN_BUILD_INTEREST."""
+    """Apply SERP filters, GKP BUILD floor, CANDIDATE ceiling, UNKNOWN_DEMAND, and MIN_BUILD_INTEREST."""
     kw_lower = keyword.strip().lower()
     is_nav = bool(audit.get("is_navigational", False))
-    verdict = str(audit.get("verdict", "SKIP"))
+    raw_verdict = str(audit.get("verdict", "SKIP"))
+    verdict = raw_verdict
     reasons = list(audit.get("weakness_reasons", []))
 
     if kw_lower in config.NAVIGATIONAL_FORCE_SKIP:
@@ -290,7 +339,7 @@ def _evaluate_verdict(
         or is_nav
         or bool(audit.get("google_widget_blocks_clicks", False))
         or bool(audit.get("answered_by_one_line_fact", False))
-        or (verdict == "BUILD" and too_strong)
+        or (verdict in {"BUILD", "CANDIDATE"} and too_strong)
     ):
         verdict = "SKIP"
         if has_stale_year(keyword) and "Stale year in keyword" not in reasons:
@@ -298,8 +347,13 @@ def _evaluate_verdict(
         if too_strong and "Competition too strong (< MIN_BUILD_COMPETITION_SCORE)" not in reasons:
             reasons.append("Competition too strong (< MIN_BUILD_COMPETITION_SCORE)")
 
-    if verdict == "BUILD":
-        if (
+    if verdict in {"BUILD", "CANDIDATE"}:
+        if monthly_searches is not None:
+            if monthly_searches < config.MIN_BUILD_MONTHLY_SEARCHES:
+                verdict = "LOW_DEMAND"
+            else:
+                verdict = "BUILD"
+        elif (
             demand_status == "unknown"
             or normalized_interest is None
             or cross_industry_interest is None
@@ -307,6 +361,9 @@ def _evaluate_verdict(
             verdict = "UNKNOWN_DEMAND"
         elif cross_industry_interest < config.MIN_BUILD_INTEREST:
             verdict = "LOW_DEMAND"
+        else:
+            # Never assign BUILD without measured monthly search volume from GKP.
+            verdict = "CANDIDATE"
 
     return verdict, is_nav, reasons
 
@@ -315,6 +372,8 @@ def rank_opportunities_dataframe(
     opportunities: list[dict[str, Any]],
     *,
     expected_schema_version: int | None = config.DATA_SCHEMA_VERSION,
+    gkp_data: dict[str, dict[str, Any]] | None = None,
+    gkp_path: Path | None = None,
 ) -> pd.DataFrame:
     """Deduplicate, exclude outdated schema rows, percentile-score, and rank opportunities."""
     columns = [
@@ -328,6 +387,9 @@ def rank_opportunities_dataframe(
         "is_navigational",
         "answered_by_one_line_fact",
         "competition_score",
+        "monthly_searches",
+        "cpc",
+        "demand_source",
         "estimated_rpm_tier",
         "execution_type",
         "google_widget_blocks_clicks",
@@ -356,8 +418,16 @@ def rank_opportunities_dataframe(
     if not compatible_opps:
         return pd.DataFrame(columns=columns)
 
-    deduped = merge_duplicate_opportunities(compatible_opps)
-    verdict_priority_map = {"BUILD": 3, "LOW_DEMAND": 2, "UNKNOWN_DEMAND": 1, "SKIP": 0}
+    gkp_lookup = gkp_data if gkp_data is not None else load_gkp_metrics(gkp_path)
+    enriched_opps = _attach_gkp_metrics(compatible_opps, gkp_lookup)
+    deduped = merge_duplicate_opportunities(enriched_opps)
+    verdict_priority_map = {
+        "BUILD": 4,
+        "CANDIDATE": 3,
+        "LOW_DEMAND": 2,
+        "UNKNOWN_DEMAND": 1,
+        "SKIP": 0,
+    }
     rows: list[dict[str, Any]] = []
 
     for item in deduped:
@@ -380,6 +450,20 @@ def rank_opportunities_dataframe(
         avg_raw = item.get("avg_interest")
         avg_val = float(avg_raw) if avg_raw is not None else None
 
+        monthly_raw = item.get("monthly_searches")
+        monthly_val = int(monthly_raw) if monthly_raw is not None else None
+        cpc_raw = item.get("cpc")
+        cpc_val = float(cpc_raw) if cpc_raw is not None else None
+
+        if monthly_val is not None:
+            demand_source = (
+                "gkp_range" if item.get("monthly_searches_is_range") else "google_keyword_planner"
+            )
+        elif cross_val is not None and demand_status != "unknown":
+            demand_source = "google_trends"
+        else:
+            demand_source = "unknown"
+
         comp_score = _resolve_competition_score(audit)
         verdict, is_nav, reasons = _evaluate_verdict(
             keyword,
@@ -388,6 +472,7 @@ def rank_opportunities_dataframe(
             cross_val,
             demand_status=demand_status,
             competition_score=comp_score,
+            monthly_searches=monthly_val,
         )
         rpm_tier = (
             config.get_industry_rpm_tier(industry)
@@ -404,6 +489,9 @@ def rank_opportunities_dataframe(
             "is_navigational": is_nav,
             "answered_by_one_line_fact": bool(audit.get("answered_by_one_line_fact", False)),
             "competition_score": comp_score,
+            "monthly_searches": monthly_val,
+            "cpc": cpc_val,
+            "demand_source": demand_source,
             "estimated_rpm_tier": rpm_tier,
             "execution_type": audit.get("execution_type", "Oracle-Backend"),
             "google_widget_blocks_clicks": bool(audit.get("google_widget_blocks_clicks", False)),
@@ -420,19 +508,27 @@ def rank_opportunities_dataframe(
             "seed": item.get("seed", ""),
             "modifier": item.get("modifier", ""),
             "_verdict_priority": verdict_priority_map.get(verdict, 0),
-            "_sort_demand": cross_val if cross_val is not None else -1.0,
+            "_sort_demand": float(monthly_val) if monthly_val is not None else (cross_val if cross_val is not None else -1.0),
         }
         rows.append(flat)
 
     sorted_build_demands = sorted(
+        float(r["monthly_searches"])
+        for r in rows
+        if r["verdict"] == "BUILD" and r["monthly_searches"] is not None
+    )
+    sorted_candidate_demands = sorted(
         float(r["cross_industry_interest"])
         for r in rows
-        if r["verdict"] == "BUILD" and r["cross_industry_interest"] is not None
+        if r["verdict"] == "CANDIDATE"
+        and r["monthly_searches"] is None
+        and r["cross_industry_interest"] is not None
     )
     for flat in rows:
         flat["composite_score"] = compute_composite_score(
             flat,
             build_demands=sorted_build_demands,
+            candidate_demands=sorted_candidate_demands,
         )
 
     df = pd.DataFrame(rows)
@@ -705,6 +801,8 @@ def run_cluster_and_export(
     top_n: int = config.TOP_BLUEPRINT_COUNT,
     gemini_api_key: str | None = None,
     genai_client_factory: Callable[[str], Any] = default_genai_client_factory,
+    gkp_path: Path | None = None,
+    gkp_data: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run Stage 4 deduplication, ranking, CSV export, and validated blueprint generation.
 
@@ -727,7 +825,10 @@ def run_cluster_and_export(
             flush=True,
         )
     ranked_df = rank_opportunities_dataframe(
-        compatible_opps, expected_schema_version=config.DATA_SCHEMA_VERSION
+        compatible_opps,
+        expected_schema_version=config.DATA_SCHEMA_VERSION,
+        gkp_data=gkp_data,
+        gkp_path=gkp_path,
     )
 
     csv_file.parent.mkdir(parents=True, exist_ok=True)
@@ -739,6 +840,7 @@ def run_cluster_and_export(
         else ranked_df[ranked_df["industry"] == industry].copy()
     )
     build_df = scoped_df[scoped_df["verdict"] == "BUILD"]
+    candidate_df = scoped_df[scoped_df["verdict"] == "CANDIDATE"]
     top_df = build_df.head(top_n).copy()
     top_tools_payload = top_df.to_dict(orient="records")
     bp_models_used: list[str] = []
@@ -763,6 +865,7 @@ def run_cluster_and_export(
         "total_ranked": len(ranked_df),
         "excluded_outdated_count": excluded_outdated_count,
         "total_build": len(build_df),
+        "total_candidate": len(candidate_df),
         "total_low_demand": int((ranked_df["verdict"] == "LOW_DEMAND").sum()),
         "total_unknown_demand": int((ranked_df["verdict"] == "UNKNOWN_DEMAND").sum()),
         "top_blueprint_count": len(top_df),

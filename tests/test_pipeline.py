@@ -73,6 +73,7 @@ def _isolate_runtime_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(config, "WAVE2_MERGED_KEYWORDS_PATH", data_dir / "3d_wave2_merged_keywords.json")
     monkeypatch.setattr(config, "WAVE2_TREND_FILTERED_PATH", data_dir / "2_wave2_trend_filtered.json")
     monkeypatch.setattr(config, "WAVE2_AUDITED_OPPORTUNITIES_PATH", data_dir / "3_wave2_audited_opportunities.json")
+    monkeypatch.setattr(config, "GKP_IMPORTED_PATH", data_dir / "gkp_keywords.json")
     monkeypatch.setattr(config, "WINNING_TOOLS_CSV_PATH", out_dir / "winning_tools.csv")
     monkeypatch.setattr(config, "SITE_BLUEPRINT_MD_PATH", out_dir / "site_blueprint.md")
 
@@ -661,6 +662,8 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
             "schema_version": config.DATA_SCHEMA_VERSION,
             "keyword": "stripe fee calculator",
             "industry": "fintech_freelance",
+            "monthly_searches": 2400,
+            "cpc": 2.5,
             "normalized_interest": 50.0,
             "cross_industry_interest": 50.0,
             "avg_interest": 50.0,
@@ -678,6 +681,8 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
             "schema_version": config.DATA_SCHEMA_VERSION,
             "keyword": "bulk dns checker",
             "industry": "infra_dns",
+            "monthly_searches": 1200,
+            "cpc": 1.8,
             "normalized_interest": 30.0,
             "cross_industry_interest": 30.0,
             "avg_interest": 30.0,
@@ -1497,6 +1502,7 @@ def test_single_industry_preserves_other_industries_across_steps(
         industry="infra_dns",
         gemini_api_key="test-gemini",
         genai_client_factory=lambda _k: bp_client,
+        gkp_data={"dmarc record checker": {"monthly_searches": 800, "cpc": 2.5}},
     )
     exported = pd.read_csv(csv_path)
     assert set(exported["keyword"].tolist()) == {"jwt decoder online", "dmarc record checker"}
@@ -1588,7 +1594,7 @@ def test_low_demand_stale_year_and_industry_rpm_tier(
         json.dumps(
             {
                 "opportunities": [
-                    _opp("audio bitrate calc", "audio_video", 60.0, 55.0),
+                    {**_opp("audio bitrate calc", "audio_video", 60.0, 55.0), "monthly_searches": 1500},
                     # In-industry norm is high (80.0), but cross_industry_interest < 5 -> LOW_DEMAND!
                     _opp("weak cross calc", "dev_ai", 80.0, 4.9),
                     # Unmeasured / unreliable anchor -> UNKNOWN_DEMAND (not LOW_DEMAND)!
@@ -2247,6 +2253,7 @@ def test_percentile_demand_no_cap_above_100_and_200() -> None:
             "schema_version": config.DATA_SCHEMA_VERSION,
             "keyword": f"tool val {val}",
             "industry": "dev_ai",
+            "monthly_searches": int(val * 10),
             "normalized_interest": val,
             "cross_industry_interest": val,
             "trend_slope": "stable",
@@ -2281,6 +2288,7 @@ def test_dedup_keeps_build_over_higher_interest_stale_or_skip() -> None:
         },
         {
             "keyword": "paypal seller fee calc",
+            "monthly_searches": 500,
             "normalized_interest": 45.0,
             "cross_industry_interest": 45.0,
             "organic_results": shared_urls,
@@ -2804,6 +2812,7 @@ def test_schema_version_excludes_outdated_rows_from_storage_and_ranking(tmp_path
                         "schema_version": config.DATA_SCHEMA_VERSION,
                         "keyword": "current v2 dev tool",
                         "industry": "dev_ai",
+                        "monthly_searches": 900,
                         "normalized_interest": 50.0,
                         "cross_industry_interest": 50.0,
                         "trend_slope": "stable",
@@ -3019,6 +3028,7 @@ def test_fallback_model_name_saved_in_audit_record_and_blueprint(tmp_path: Path)
             cache_dir=cache_dir,
             gemini_api_key="test-gemini",
             genai_client_factory=lambda _k: step4_client,
+            gkp_data={"jwt token tester": {"monthly_searches": 600, "cpc": 1.5}},
         )
     assert res4["blueprint_model"] == config.GEMINI_FALLBACK_MODELS[0]
     bp_cache_payload = json.loads(next((cache_dir / "blueprint").glob("*.json")).read_text(encoding="utf-8"))
@@ -3031,9 +3041,110 @@ def test_fallback_model_name_saved_in_audit_record_and_blueprint(tmp_path: Path)
         cache_dir=cache_dir,
         gemini_api_key="test-gemini",
         genai_client_factory=lambda _k: step4_client,
+        gkp_data={"jwt token tester": {"monthly_searches": 600, "cpc": 1.5}},
     )
     assert res4_cached["blueprint_cache_hit"] is True
     assert res4_cached["blueprint_model"] == config.GEMINI_FALLBACK_MODELS[0]
+
+
+def test_gkp_csv_import_and_candidate_verdict_ceiling(tmp_path: Path) -> None:
+    """Item 7: GKP CSV import (UTF-16LE TSV & UTF-8 CSV) gates BUILD; without it, max verdict is CANDIDATE."""
+    from utils.keyword_planner import import_gkp_csv, load_gkp_metrics, parse_gkp_csv
+
+    # 1) UTF-16LE tab-separated Google Keyword Planner export with 2 banner lines + range values
+    tsv_path = tmp_path / "gkp_export.csv"
+    tsv_text = (
+        "Keyword Stats 2026-12-31 at 12:00:00\n"
+        "2026-01-01 - 2026-12-31\n"
+        "Keyword\tCurrency\tAvg. monthly searches\tCompetition\tTop of page bid (low range)\tTop of page bid (high range)\n"
+        "json schema validator\tUSD\t1K - 10K\tLow\t$1.20\t$2.80\n"
+        "tiny gkp tool\tUSD\t10 - 100\tLow\t$0.50\t$1.00\n"
+        "ultra tiny gkp\tUSD\t< 10\tLow\t--\t--\n"
+        "unknown trends gkp\tUSD\t1,500\tMedium\t$3.00\t$5.00\n"
+    )
+    tsv_path.write_bytes(tsv_text.encode("utf-16"))
+
+    parsed = parse_gkp_csv(tsv_path)
+    assert parsed["json schema validator"]["monthly_searches"] == 5500
+    assert parsed["json schema validator"]["monthly_searches_is_range"] is True
+    assert parsed["json schema validator"]["cpc"] == pytest.approx(2.0)
+    assert parsed["tiny gkp tool"]["monthly_searches"] == 55
+    assert parsed["ultra tiny gkp"]["monthly_searches"] == 5
+    assert parsed["unknown trends gkp"]["monthly_searches"] == 1500
+    assert parsed["unknown trends gkp"]["cpc"] == pytest.approx(4.0)
+
+    # CLI --step gkp --gkp-csv imports into config.GKP_IMPORTED_PATH cleanly
+    exit_code = cli.main(["--step", "gkp", "--gkp-csv", str(tsv_path)])
+    assert exit_code == 0
+    assert config.GKP_IMPORTED_PATH.exists()
+    assert len(load_gkp_metrics()) == 4
+
+    # 2) Ranking uses GKP when present, caps non-GKP keywords at CANDIDATE (never BUILD)
+    opps = [
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "json schema validator",
+            "industry": "dev_ai",
+            "normalized_interest": 40.0,
+            "cross_industry_interest": 40.0,
+            "trend_slope": "growing",
+            "audit": _make_v3_audit("json schema validator", verdict="BUILD").model_dump(),
+        },
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "no gkp candidate",
+            "industry": "dev_ai",
+            "normalized_interest": 90.0,
+            "cross_industry_interest": 90.0,
+            "trend_slope": "growing",
+            "audit": _make_v3_audit("no gkp candidate", verdict="BUILD").model_dump(),
+        },
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "tiny gkp tool",
+            "industry": "dev_ai",
+            "normalized_interest": 80.0,
+            "cross_industry_interest": 80.0,
+            "trend_slope": "stable",
+            "audit": _make_v3_audit("tiny gkp tool", verdict="BUILD").model_dump(),
+        },
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "unknown trends gkp",
+            "industry": "dev_ai",
+            "normalized_interest": None,
+            "cross_industry_interest": None,
+            "demand_status": "unknown",
+            "trend_slope": "unknown",
+            "audit": _make_v3_audit("unknown trends gkp", verdict="BUILD").model_dump(),
+        },
+    ]
+
+    df = rank_opportunities_dataframe(opps)
+    by_kw = df.set_index("keyword").to_dict(orient="index")
+    assert by_kw["json schema validator"]["verdict"] == "BUILD"
+    assert by_kw["json schema validator"]["monthly_searches"] == 5500
+    assert by_kw["json schema validator"]["cpc"] == pytest.approx(2.0)
+    assert by_kw["json schema validator"]["demand_source"] == "gkp_range"
+
+    # Without GKP monthly searches, max verdict is CANDIDATE (never BUILD!)
+    assert by_kw["no gkp candidate"]["verdict"] == "CANDIDATE"
+    assert by_kw["no gkp candidate"]["demand_source"] == "google_trends"
+
+    # GKP monthly searches < MIN_BUILD_MONTHLY_SEARCHES forces LOW_DEMAND even when Trends was 80
+    assert by_kw["tiny gkp tool"]["verdict"] == "LOW_DEMAND"
+
+    # GKP monthly searches >= MIN_BUILD_MONTHLY_SEARCHES promotes even if Trends was unknown
+    assert by_kw["unknown trends gkp"]["verdict"] == "BUILD"
+    assert by_kw["unknown trends gkp"]["demand_source"] == "google_keyword_planner"
+
+    # Also test plain UTF-8 comma-separated CSV import
+    utf8_csv = tmp_path / "clean.csv"
+    utf8_csv.write_text("Keyword,Monthly Searches,CPC\ncron generator,3200,$1.75\n", encoding="utf-8")
+    imported = import_gkp_csv(utf8_csv, output_path=tmp_path / "gkp_merged.json")
+    assert imported["keywords"]["cron generator"]["monthly_searches"] == 3200
+    assert imported["keywords"]["cron generator"]["cpc"] == pytest.approx(1.75)
+
 
 
 

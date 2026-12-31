@@ -46,7 +46,7 @@ def collect_sitemap_candidate_domains(
         ind = str(opp.get("industry") or "general")
         if industry != "all" and ind != industry:
             continue
-        if opp.get("audit", {}).get("verdict") != "BUILD":
+        if opp.get("audit", {}).get("verdict") not in {"BUILD", "CANDIDATE"}:
             continue
         for domain in opp.get("top_domains", []):
             raw_host = str(domain).strip().lower()

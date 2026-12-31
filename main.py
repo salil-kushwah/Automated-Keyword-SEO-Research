@@ -35,6 +35,7 @@ from pipeline.step4_cluster_export import (
     run_cluster_and_export,
 )
 from utils.cache import DiskCache, compute_md5
+from utils.keyword_planner import import_gkp_csv
 from utils.storage import atomic_write_json, filter_compatible_records
 
 
@@ -45,9 +46,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--step",
-        choices=["1", "2", "3", "3b", "4", "all"],
+        choices=["1", "2", "3", "3b", "4", "gkp", "all"],
         default="all",
-        help="Pipeline stage to execute (1=Harvest, 2=Trends, 3=SERP+Audit, 3b=Sitemap Miner, 4=Rank+Blueprint, all=1..4).",
+        help="Pipeline stage to execute (1=Harvest, 2=Trends, 3=SERP+Audit, 3b=Sitemap Miner, 4=Rank+Blueprint, gkp=Import GKP CSV, all=1..4).",
+    )
+    parser.add_argument(
+        "--gkp-csv",
+        type=Path,
+        default=None,
+        help="Path to a Google Keyword Planner CSV/TSV export (imports monthly searches & CPC into data/gkp_keywords.json).",
     )
     parser.add_argument(
         "--industry",
@@ -486,16 +493,28 @@ def run_pipeline(
     deep: bool = False,
     wave2: bool = False,
     dry_run: bool = False,
+    gkp_csv: Path | None = None,
 ) -> dict[str, Any]:
     """Execute selected pipeline stages or dry-run inspection."""
     steps = _selected_steps(step_arg)
     if dry_run:
         return run_dry_run(steps, industry=industry, deep=deep, wave2=wave2)
 
+    results: dict[str, Any] = {}
+    if gkp_csv is not None:
+        gkp_res = import_gkp_csv(Path(gkp_csv))
+        results["gkp"] = gkp_res
+        print(
+            f"[GKP] Imported {gkp_res['imported_count']} keywords "
+            f"(total stored={gkp_res['total_keywords']}) -> {config.GKP_IMPORTED_PATH}"
+        )
+        if step_arg == "gkp":
+            return results
+    elif step_arg == "gkp":
+        raise ValueError("--gkp-csv PATH is required when --step gkp is selected.")
+
     if wave2:
         return run_wave2_pipeline(industry=industry)
-
-    results: dict[str, Any] = {}
 
     if "1" in steps:
         print(f"[Step 1] Harvesting keywords from Google Autocomplete (industry={industry}, deep={deep})...")
@@ -566,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
             deep=args.deep,
             wave2=args.wave2,
             dry_run=args.dry_run,
+            gkp_csv=args.gkp_csv,
         )
         if summary.get("stopped_early"):
             return 2

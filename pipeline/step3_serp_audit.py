@@ -459,7 +459,7 @@ def collect_wave2_related_keywords(
 
     wave2: list[dict[str, Any]] = []
     for opp in opportunities:
-        if opp.get("audit", {}).get("verdict") != "BUILD":
+        if opp.get("audit", {}).get("verdict") not in {"BUILD", "CANDIDATE"}:
             continue
         industry = str(opp.get("industry") or "general")
         parent_kw = str(opp.get("keyword") or "")
