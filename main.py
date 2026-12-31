@@ -163,7 +163,8 @@ def run_dry_run(steps: list[int]) -> dict[str, Any]:
         if config.AUDITED_OPPORTUNITIES_PATH.exists():
             opps = _load_audited_opportunities(config.AUDITED_OPPORTUNITIES_PATH)
             ranked_df = rank_opportunities_dataframe(opps)
-            top_tools = ranked_df.head(config.TOP_BLUEPRINT_COUNT).to_dict(orient="records")
+            build_df = ranked_df[ranked_df["verdict"] == "BUILD"]
+            top_tools = build_df.head(config.TOP_BLUEPRINT_COUNT).to_dict(orient="records")
             bp_cached = (
                 True
                 if not top_tools

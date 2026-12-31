@@ -18,6 +18,7 @@ from pipeline.step1_harvest import parse_autocomplete_xml, run_harvest
 from pipeline.step2_trends import (
     analyze_interest_series,
     chunk_keywords,
+    compute_normalized_interest,
     run_trends_filter,
 )
 from pipeline.step3_serp_audit import (
@@ -29,10 +30,12 @@ from pipeline.step4_cluster_export import (
     BlueprintToolPlan,
     NicheCluster,
     SiteBlueprint,
+    compute_composite_score,
     rank_opportunities_dataframe,
     run_cluster_and_export,
 )
 from utils.cache import DiskCache
+from utils.llm import generate_structured_json
 
 
 # ---------------------------------------------------------------------------
@@ -162,10 +165,18 @@ def test_analyze_interest_series_trends() -> None:
     assert dead["avg_interest"] == 0.0
 
 
-def test_chunk_keywords_batches_of_five() -> None:
-    items = [{"keyword": f"kw-{i}"} for i in range(12)]
-    batches = chunk_keywords(items, batch_size=5)
-    assert [len(b) for b in batches] == [5, 5, 2]
+def test_chunk_keywords_batches_of_four() -> None:
+    items = [{"keyword": f"kw-{i}"} for i in range(10)]
+    batches = chunk_keywords(items)
+    assert config.TRENDS_BATCH_SIZE == 4
+    assert [len(b) for b in batches] == [4, 4, 2]
+
+
+def test_compute_normalized_interest_benchmark_scaling() -> None:
+    assert compute_normalized_interest(25.0, 50.0) == 25.0
+    assert compute_normalized_interest(50.0, 50.0) == 50.0
+    assert compute_normalized_interest(120.0, 20.0) == 100.0  # capped at 100.0
+    assert compute_normalized_interest(14.5, 0.0) == 14.5     # zero-benchmark fallback
 
 
 def test_step2_trends_filters_dead_and_resumes_after_429(tmp_path: Path) -> None:
@@ -190,14 +201,16 @@ def test_step2_trends_filters_dead_and_resumes_after_429(tmp_path: Path) -> None
             "dead zero tool": [0, 0, 0, 0, 0, 0],
             "regex tester live": [50, 50, 51, 49, 50, 50],
             "ssl expiry checker": [30, 28, 25, 22, 18, 15],
-            "dns propagation bulk": [15, 16, 17, 18, 19, 20],
+            "regex tester": [20, 20, 20, 20, 20, 20],
             "isPartial": [False] * 5 + [True],
         },
         index=dates,
     )
     df_batch_2 = pd.DataFrame(
         {
+            "dns propagation bulk": [15, 16, 17, 18, 19, 20],
             "stripe fee calculator": [35, 40, 45, 50, 55, 60],
+            "regex tester": [20, 20, 20, 20, 20, 20],
             "isPartial": [False] * 6,
         },
         index=dates,
@@ -223,7 +236,11 @@ def test_step2_trends_filters_dead_and_resumes_after_429(tmp_path: Path) -> None
     assert partial_res["partial"] is True
     assert partial_res["completed_batches"] == 1
     assert partial_res["total_batches"] == 2
-    assert partial_res["surviving_count"] == 4  # dead zero tool filtered out
+    assert partial_res["surviving_count"] == 3  # dead zero tool filtered out
+    # Verify benchmark was passed to build_payload and normalized_interest stored
+    first_kw_list = mock_client.build_payload.call_args_list[0].kwargs["kw_list"]
+    assert config.TRENDS_BENCHMARK_KEYWORD in first_kw_list
+    assert len(first_kw_list) == 5
     # Verify exponential backoff sleeps (2.0 before call + 4.0 + 8.0 backoff)
     sleep_args = [call.args[0] for call in mock_sleep.call_args_list]
     assert 2.0 in sleep_args
@@ -250,6 +267,10 @@ def test_step2_trends_filters_dead_and_resumes_after_429(tmp_path: Path) -> None
     assert resumed["cache_hits"] == 1
     assert resumed["network_calls"] == 1
     assert resumed["surviving_count"] == 5
+    stripe_rec = next(c for c in resumed["candidates"] if c["keyword"] == "stripe fee calculator")
+    # stripe avg = 47.5, benchmark avg = 20.0 -> min(100, round((47.5/20.0)*50, 2)) = 100.0
+    assert stripe_rec["avg_interest"] == 47.5
+    assert stripe_rec["normalized_interest"] == 100.0
     mock_sleep_2.assert_called_once_with(2.0)
 
 
@@ -272,6 +293,7 @@ def test_step2_trends_rescues_masked_keywords(tmp_path: Path) -> None:
             "pdf converter": [80, 85, 90, 95, 100, 100],
             "stripe fee calculator": [0, 0, 0, 0, 0, 0],
             "bulk ssl expiry checker": [0, 0, 0, 0, 0, 0],
+            "regex tester": [10, 10, 10, 10, 10, 10],
             "isPartial": [False] * 6,
         },
         index=dates,
@@ -281,6 +303,7 @@ def test_step2_trends_rescues_masked_keywords(tmp_path: Path) -> None:
         {
             "stripe fee calculator": [20, 25, 30, 35, 40, 50],
             "bulk ssl expiry checker": [10, 12, 15, 18, 20, 25],
+            "regex tester": [20, 20, 20, 20, 20, 20],
             "isPartial": [False] * 6,
         },
         index=dates,
@@ -365,6 +388,7 @@ def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> No
         kw = contents.split("Target keyword: ")[1].splitlines()[0].strip()
         audit = SerpAuditResult(
             keyword=kw,
+            has_clear_tool_intent=True,
             google_widget_blocks_clicks=False,
             weak_serp_score=9 if "stripe" in kw else 8,
             weakness_reasons=["Reddit thread in top 5"],
@@ -377,21 +401,41 @@ def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> No
     mock_genai = MagicMock()
     mock_genai.models.generate_content.side_effect = fake_generate_content
 
-    res1 = run_serp_audit(
-        input_path=trend_path,
-        output_path=out_path,
-        cache_dir=cache_dir,
-        max_candidates=2,
-        serper_api_key="test-serper-key",
-        gemini_api_key="test-gemini-key",
-        session=mock_session,
-        genai_client_factory=lambda _: mock_genai,
-    )
+    with patch("pipeline.step3_serp_audit.time.sleep") as mock_sleep:
+        res1 = run_serp_audit(
+            input_path=trend_path,
+            output_path=out_path,
+            cache_dir=cache_dir,
+            max_candidates=2,
+            serper_api_key="test-serper-key",
+            gemini_api_key="test-gemini-key",
+            session=mock_session,
+            genai_client_factory=lambda _: mock_genai,
+        )
 
     assert res1["audited_count"] == 2
     assert res1["serper_calls"] == 2
     assert res1["gemini_calls"] == 2
     assert res1["build_count"] == 2
+    assert mock_sleep.call_count == 2
+    mock_sleep.assert_called_with(config.GEMINI_DELAY_SEC)
+
+    # Cached Gemini re-run must not sleep or invoke Gemini.
+    mock_genai.models.generate_content.reset_mock()
+    with patch("pipeline.step3_serp_audit.time.sleep") as mock_sleep_cached:
+        res_cached = run_serp_audit(
+            input_path=trend_path,
+            output_path=out_path,
+            cache_dir=cache_dir,
+            max_candidates=2,
+            serper_api_key="test-serper-key",
+            gemini_api_key="test-gemini-key",
+            session=mock_session,
+            genai_client_factory=lambda _: mock_genai,
+        )
+    assert res_cached["gemini_cache_hits"] == 2
+    assert res_cached["gemini_calls"] == 0
+    mock_sleep_cached.assert_not_called()
 
     # Simulate prompt tweak by clearing ONLY gemini cache; Serper cache must remain hit!
     for file in (cache_dir / "gemini").glob("*.json"):
@@ -399,21 +443,107 @@ def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> No
     mock_session.post.reset_mock()
     mock_genai.models.generate_content.reset_mock()
 
-    res2 = run_serp_audit(
-        input_path=trend_path,
-        output_path=out_path,
-        cache_dir=cache_dir,
-        max_candidates=2,
-        serper_api_key="test-serper-key",
-        gemini_api_key="test-gemini-key",
-        session=mock_session,
-        genai_client_factory=lambda _: mock_genai,
-    )
+    with patch("pipeline.step3_serp_audit.time.sleep") as mock_sleep_tweak:
+        res2 = run_serp_audit(
+            input_path=trend_path,
+            output_path=out_path,
+            cache_dir=cache_dir,
+            max_candidates=2,
+            serper_api_key="test-serper-key",
+            gemini_api_key="test-gemini-key",
+            session=mock_session,
+            genai_client_factory=lambda _: mock_genai,
+        )
 
     assert res2["serper_cache_hits"] == 2
     assert res2["serper_calls"] == 0
     assert res2["gemini_calls"] == 2
+    assert mock_sleep_tweak.call_count == 2
     mock_session.post.assert_not_called()
+
+
+def test_step3_prompt_v2_and_tool_intent_guardrail(tmp_path: Path) -> None:
+    from pipeline.step3_serp_audit import SERP_AUDIT_PROMPT_VERSION, audit_serp_with_gemini, build_serp_audit_prompt
+
+    assert SERP_AUDIT_PROMPT_VERSION == "v2"
+    prompt = build_serp_audit_prompt("ssl tax rate", {"organic_results": []})
+    assert "has_clear_tool_intent=false" in prompt
+    assert "ssl tax rate" in prompt
+
+    # Even if a mocked LLM returns verdict="BUILD" with has_clear_tool_intent=False, guardrail forces SKIP.
+    inconsistent_audit = SerpAuditResult(
+        keyword="ssl tax rate",
+        has_clear_tool_intent=False,
+        google_widget_blocks_clicks=False,
+        weak_serp_score=8,
+        weakness_reasons=["Government tax authority homonym"],
+        estimated_rpm_tier="High",
+        execution_type="Client-Side",
+        verdict="BUILD",
+    )
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = SimpleNamespace(
+        parsed=inconsistent_audit,
+        text=inconsistent_audit.model_dump_json(),
+    )
+    cache = DiskCache(tmp_path / "cache", namespace="gemini")
+    result, from_cache, _ = audit_serp_with_gemini(
+        keyword="ssl tax rate",
+        serp_summary={"organic_results": []},
+        cache=cache,
+        client=mock_client,
+    )
+    assert from_cache is False
+    assert result.has_clear_tool_intent is False
+    assert result.verdict == "SKIP"
+
+
+def test_llm_retry_on_429_exponential_backoff() -> None:
+    expected = SerpAuditResult(
+        keyword="jwt decoder",
+        has_clear_tool_intent=True,
+        google_widget_blocks_clicks=False,
+        weak_serp_score=8,
+        weakness_reasons=["Forum thread"],
+        estimated_rpm_tier="High",
+        execution_type="Client-Side",
+        verdict="BUILD",
+    )
+    mock_client = MagicMock()
+    err_429 = RuntimeError("429 RESOURCE_EXHAUSTED")
+    mock_client.models.generate_content.side_effect = [
+        err_429,
+        err_429,
+        err_429,
+        SimpleNamespace(parsed=expected, text=expected.model_dump_json()),
+    ]
+
+    with patch("utils.llm.time.sleep") as mock_sleep:
+        result, _ = generate_structured_json(
+            prompt="test",
+            schema=SerpAuditResult,
+            model_name=config.GEMINI_MODEL,
+            temperature=0.1,
+            api_key="test-key",
+            client=mock_client,
+            backoff_base_sec=5.0,
+        )
+
+    assert result.keyword == "jwt decoder"
+    assert [c.args[0] for c in mock_sleep.call_args_list] == [5.0, 10.0, 20.0]
+
+    # Exceeding 3 retries raises the error.
+    mock_client.models.generate_content.side_effect = [err_429, err_429, err_429, err_429]
+    with patch("utils.llm.time.sleep"), pytest.raises(RuntimeError, match="429"):
+        generate_structured_json(
+            prompt="test",
+            schema=SerpAuditResult,
+            model_name=config.GEMINI_MODEL,
+            temperature=0.1,
+            api_key="test-key",
+            client=mock_client,
+            backoff_base_sec=1.0,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +666,7 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
     )
 
     assert res["total_ranked"] == 3
+    assert res["top_blueprint_count"] == 2  # SKIP row excluded from blueprint
     assert res["cluster_count"] == 1
     assert csv_path.exists()
     assert md_path.exists()
@@ -547,11 +678,97 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
         "widget blocked calc",
     ]
     assert list(df["rank"]) == [1, 2, 3]
+    assert "normalized_interest" in df.columns
+
+    # Verify prompt passed to Gemini only contains BUILD tools, not SKIP.
+    prompt_arg = mock_genai.models.generate_content.call_args.kwargs["contents"]
+    assert "stripe fee calculator" in prompt_arg
+    assert "bulk dns checker" in prompt_arg
+    assert "widget blocked calc" not in prompt_arg
 
     md_text = md_path.read_text(encoding="utf-8")
     assert "Creator & SaaS Fee Calculators" in md_text
     assert "`stripe fee calculator`" in md_text
+    assert "widget blocked calc" not in md_text
     assert "No search volume or keyword difficulty metrics were fabricated" in md_text
+
+
+def test_step4_empty_build_df_and_rebalanced_weights(tmp_path: Path) -> None:
+    assert config.SCORE_WEIGHT_WEAK_SERP == 0.75
+    assert config.SCORE_WEIGHT_DEMAND == 0.10
+    assert config.GEMINI_DELAY_SEC == 4.0
+    assert len(config.SEED_NICHES) == 16
+    assert "heic" in config.SEED_NICHES
+    assert "yaml to json" in config.SEED_NICHES
+
+    score = compute_composite_score(
+        {
+            "weak_serp_score": 8,
+            "normalized_interest": 40.0,
+            "avg_interest": 10.0,
+            "trend_slope": "growing",
+            "estimated_rpm_tier": "High",
+            "execution_type": "Client-Side",
+            "google_widget_blocks_clicks": False,
+            "verdict": "BUILD",
+        }
+    )
+    # 8*10*0.75 + 40*0.10 + 10 + 12 + 5 = 60 + 4 + 27 = 91.0
+    assert score == 91.0
+
+    audited_path = tmp_path / "3_audited_opportunities.json"
+    csv_path = tmp_path / "output" / "winning_tools.csv"
+    md_path = tmp_path / "output" / "site_blueprint.md"
+    cache_dir = tmp_path / "cache"
+
+    audited_path.write_text(
+        json.dumps(
+            {
+                "opportunities": [
+                    {
+                        "keyword": "blocked calc",
+                        "normalized_interest": 60.0,
+                        "avg_interest": 60.0,
+                        "peak_interest": 100.0,
+                        "trend_slope": "stable",
+                        "trend_slope_value": 0.0,
+                        "has_answer_box": True,
+                        "has_knowledge_graph": False,
+                        "top_domains": ["google.com"],
+                        "seed": "calc",
+                        "modifier": "calculator",
+                        "audit": {
+                            "keyword": "blocked calc",
+                            "google_widget_blocks_clicks": True,
+                            "weak_serp_score": 2,
+                            "weakness_reasons": ["Google widget"],
+                            "estimated_rpm_tier": "Low",
+                            "execution_type": "Client-Side",
+                            "verdict": "SKIP",
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mock_genai = MagicMock()
+    res = run_cluster_and_export(
+        input_path=audited_path,
+        csv_output_path=csv_path,
+        blueprint_output_path=md_path,
+        cache_dir=cache_dir,
+        gemini_api_key="test-gemini-key",
+        genai_client_factory=lambda _: mock_genai,
+    )
+
+    assert res["total_ranked"] == 1
+    assert res["top_blueprint_count"] == 0
+    assert res["cluster_count"] == 0
+    mock_genai.models.generate_content.assert_not_called()
+    assert pd.read_csv(csv_path)["keyword"].tolist() == ["blocked calc"]
+    assert "No BUILD-verdict tools available" in md_path.read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

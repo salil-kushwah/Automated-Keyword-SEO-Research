@@ -51,7 +51,8 @@ class SiteBlueprint(BaseModel):
 def compute_composite_score(row: dict[str, Any]) -> float:
     """Compute a deterministic ranking score strictly from observed Stage 2 & 3 fields."""
     weak_serp = float(row.get("weak_serp_score", 0))
-    avg_interest = float(row.get("avg_interest", 0.0))
+    raw_norm = row.get("normalized_interest")
+    demand_interest = float(raw_norm if raw_norm is not None else row.get("avg_interest", 0.0))
     trend_slope = str(row.get("trend_slope", "stable"))
     rpm_tier = str(row.get("estimated_rpm_tier", "Low"))
     execution_type = str(row.get("execution_type", "Oracle-Backend"))
@@ -59,7 +60,7 @@ def compute_composite_score(row: dict[str, Any]) -> float:
     verdict = str(row.get("verdict", "SKIP"))
 
     base = (weak_serp * 10.0 * config.SCORE_WEIGHT_WEAK_SERP) + (
-        avg_interest * config.SCORE_WEIGHT_DEMAND
+        demand_interest * config.SCORE_WEIGHT_DEMAND
     )
     score = (
         base
@@ -79,10 +80,12 @@ def rank_opportunities_dataframe(opportunities: list[dict[str, Any]]) -> pd.Data
         "keyword",
         "composite_score",
         "verdict",
+        "has_clear_tool_intent",
         "weak_serp_score",
         "estimated_rpm_tier",
         "execution_type",
         "google_widget_blocks_clicks",
+        "normalized_interest",
         "avg_interest",
         "peak_interest",
         "trend_slope",
@@ -103,10 +106,16 @@ def rank_opportunities_dataframe(opportunities: list[dict[str, Any]]) -> pd.Data
         flat = {
             "keyword": item.get("keyword", ""),
             "verdict": audit.get("verdict", "SKIP"),
+            "has_clear_tool_intent": bool(audit.get("has_clear_tool_intent", True)),
             "weak_serp_score": int(audit.get("weak_serp_score", 1)),
             "estimated_rpm_tier": audit.get("estimated_rpm_tier", "Low"),
             "execution_type": audit.get("execution_type", "Oracle-Backend"),
             "google_widget_blocks_clicks": bool(audit.get("google_widget_blocks_clicks", False)),
+            "normalized_interest": float(
+                item["normalized_interest"]
+                if item.get("normalized_interest") is not None
+                else item.get("avg_interest", 0.0)
+            ),
             "avg_interest": float(item.get("avg_interest", 0.0)),
             "peak_interest": float(item.get("peak_interest", 0.0)),
             "trend_slope": item.get("trend_slope", "stable"),
@@ -124,7 +133,7 @@ def rank_opportunities_dataframe(opportunities: list[dict[str, Any]]) -> pd.Data
 
     df = pd.DataFrame(rows)
     df = df.sort_values(
-        by=["_verdict_priority", "composite_score", "weak_serp_score", "avg_interest"],
+        by=["_verdict_priority", "composite_score", "weak_serp_score", "normalized_interest"],
         ascending=[False, False, False, False],
     ).reset_index(drop=True)
     df.insert(0, "rank", range(1, len(df) + 1))
@@ -160,7 +169,7 @@ def generate_site_blueprint(
     if not top_tools:
         return (
             SiteBlueprint(
-                executive_summary="No audited tools were available to build a site blueprint.",
+                executive_summary="No audited BUILD tools were available to build a site blueprint.",
                 clusters=[],
                 recommended_build_order=[],
             ),
@@ -220,16 +229,20 @@ def render_blueprint_markdown(
         "",
         "## Top Ranked Micro-Tools",
         "",
-        "| Rank | Keyword | Score | Verdict | Weak SERP | 5y Avg Interest | Trend | RPM | Execution |",
-        "|---:|---|---:|---|---:|---:|---|---|---|",
+        "| Rank | Keyword | Score | Verdict | Weak SERP | Norm Interest | 5y Raw Avg | Trend | RPM | Execution |",
+        "|---:|---|---:|---|---:|---:|---:|---|---|---|",
     ]
 
-    for _, row in top_df.iterrows():
-        lines.append(
-            f"| {int(row['rank'])} | `{row['keyword']}` | {row['composite_score']:.2f} | "
-            f"{row['verdict']} | {int(row['weak_serp_score'])}/10 | {row['avg_interest']:.1f} | "
-            f"{row['trend_slope']} | {row['estimated_rpm_tier']} | {row['execution_type']} |"
-        )
+    if top_df.empty:
+        lines.append("| — | _No BUILD-verdict tools available_ | — | — | — | — | — | — | — | — |")
+    else:
+        for _, row in top_df.iterrows():
+            norm_val = row.get("normalized_interest", row["avg_interest"])
+            lines.append(
+                f"| {int(row['rank'])} | `{row['keyword']}` | {row['composite_score']:.2f} | "
+                f"{row['verdict']} | {int(row['weak_serp_score'])}/10 | {norm_val:.1f} | "
+                f"{row['avg_interest']:.1f} | {row['trend_slope']} | {row['estimated_rpm_tier']} | {row['execution_type']} |"
+            )
 
     lines.extend(["", "## Cohesive Niche Site Clusters", ""])
     if not blueprint.clusters:
@@ -299,7 +312,8 @@ def run_cluster_and_export(
     csv_file.parent.mkdir(parents=True, exist_ok=True)
     ranked_df.to_csv(csv_file, index=False, encoding="utf-8")
 
-    top_df = ranked_df.head(top_n).copy()
+    build_df = ranked_df[ranked_df["verdict"] == "BUILD"]
+    top_df = build_df.head(top_n).copy()
     top_tools_payload = top_df.to_dict(orient="records")
     blueprint, blueprint_cached = generate_site_blueprint(
         top_tools=top_tools_payload,

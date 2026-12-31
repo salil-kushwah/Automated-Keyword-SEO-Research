@@ -34,8 +34,8 @@ def generate_structured_json(
     temperature: float,
     api_key: str | None,
     client: Any | None = None,
-    client_factory: Callable[[str], Any] = default_genai_client_factory,
-    max_retries: int = 4,
+        client_factory: Callable[[str], Any] = default_genai_client_factory,
+    max_retries: int = 3,
     backoff_base_sec: float = 5.0,
 ) -> tuple[T, Any]:
     """Call Gemini with Pydantic structured output and exponential backoff on 429s."""

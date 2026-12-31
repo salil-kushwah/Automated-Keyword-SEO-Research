@@ -22,14 +22,22 @@ SITE_BLUEPRINT_MD_PATH = OUTPUT_DIR / "site_blueprint.md"
 
 # Stage 1: Google Autocomplete harvesting
 SEED_NICHES: list[str] = [
-    "pdf",
-    "image",
-    "json",
-    "dns",
-    "ssl",
+    "heic",
+    "webp",
+    "avif",
+    "compress jpg to",
+    "dmarc",
+    "spf record",
+    "http redirect",
+    "ssl expiry",
     "stripe fee",
-    "regex",
-    "audio",
+    "paypal fee",
+    "upwork fee",
+    "saas churn",
+    "jwt",
+    "cron expression",
+    "llm token",
+    "yaml to json",
 ]
 
 INTENT_MODIFIERS: list[str] = [
@@ -53,11 +61,13 @@ TRENDS_TIMEFRAME = "today 5-y"
 TRENDS_GEO = "US"
 TRENDS_HL = "en-US"
 TRENDS_TZ = 360
-TRENDS_BATCH_SIZE = 5
+TRENDS_BATCH_SIZE = 4
+TRENDS_BENCHMARK_KEYWORD = "regex tester"
 TRENDS_DELAY_SEC = 2.0
 TRENDS_MAX_RETRIES = 4
 TRENDS_BACKOFF_BASE_SEC = 4.0
-MIN_AVG_INTEREST = 1.0
+# When benchmarked against "regex tester" (avg ~51), 0.01 keeps real long-tail demand while dropping dead 0.0 queries.
+MIN_AVG_INTEREST = 0.01
 TRENDS_RESCUE_PASSES = 1
 TRENDS_MASKED_SIBLING_PEAK = 75.0
 TREND_SLOPE_GROWTH_THRESHOLD = 0.05
@@ -71,11 +81,12 @@ SERPER_TIMEOUT_SEC = 15
 MAX_SERP_CANDIDATES = 165
 # Use gemini-3.5-flash-lite (gemini-2.5-flash returns 404 NOT_FOUND for new API keys)
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_DELAY_SEC = 4.0
 
 # Stage 4: Deterministic ranking & blueprint clustering
 TOP_BLUEPRINT_COUNT = 20
-SCORE_WEIGHT_WEAK_SERP = 0.55
-SCORE_WEIGHT_DEMAND = 0.30
+SCORE_WEIGHT_WEAK_SERP = 0.75
+SCORE_WEIGHT_DEMAND = 0.10
 TREND_BONUSES: dict[str, float] = {
     "growing": 10.0,
     "stable": 4.0,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -15,13 +16,14 @@ import config
 from utils.cache import DiskCache, compute_md5
 from utils.llm import default_genai_client_factory, generate_structured_json
 
-SERP_AUDIT_PROMPT_VERSION = "v1"
+SERP_AUDIT_PROMPT_VERSION = "v2"
 
 
 class SerpAuditResult(BaseModel):
     """Exact Pydantic structured output schema returned by Gemini SERP audit."""
 
     keyword: str
+    has_clear_tool_intent: bool
     google_widget_blocks_clicks: bool
     weak_serp_score: int = Field(ge=1, le=10)
     weakness_reasons: list[str]
@@ -124,12 +126,16 @@ def build_serp_audit_prompt(keyword: str, serp_summary: dict[str, Any]) -> str:
         "2. Base weak_serp_score (1-10, where 10 = weakest competition / easiest to outrank with a fast micro-tool) "
         "strictly on observed competitors: Reddit/Quora/forum threads, generic blog posts/listicles instead of dedicated interactive tools, "
         "outdated sites, or mismatched intent.\n"
-        "3. Set google_widget_blocks_clicks=true if has_answer_box or has_knowledge_graph directly satisfies the user's need on Google itself "
+        "3. Set has_clear_tool_intent=false and force verdict='SKIP' if ANY of the following apply:\n"
+        "   a) The query is a troubleshooting, error, or review query (e.g., 'not uploading', 'review', 'fix').\n"
+        "   b) The query is a homonym unrelated to web utilities (e.g., 'ssl tax rate', 'geometric/normal/binomial pdf' statistics).\n"
+        "   c) The SERP is dominated by mobile app stores (Google Play / Apple App Store) for a native phone app rather than a web tool.\n"
+        "4. Set google_widget_blocks_clicks=true if has_answer_box or has_knowledge_graph directly satisfies the user's need on Google itself "
         "(making a standalone site unlikely to earn clicks).\n"
-        "4. Classify estimated_rpm_tier ('High', 'Medium', 'Low') from commercial/B2B/developer/fintech intent in the query and SERP.\n"
-        "5. Classify execution_type as 'Client-Side' if a browser JS/WASM tool can perform the task locally (especially 'without upload' privacy tools), "
+        "5. Classify estimated_rpm_tier ('High', 'Medium', 'Low') from commercial/B2B/developer/fintech intent in the query and SERP.\n"
+        "6. Classify execution_type as 'Client-Side' if a browser JS/WASM tool can perform the task locally (especially 'without upload' privacy tools), "
         "or 'Oracle-Backend' if server-side compute, external network lookups (DNS/SSL), or heavy processing is required.\n"
-        "6. Set verdict='BUILD' only if google_widget_blocks_clicks is false and a micro-tool can realistically compete; otherwise 'SKIP'.\n\n"
+        "7. Set verdict='BUILD' only if has_clear_tool_intent is true, google_widget_blocks_clicks is false, and a micro-tool can realistically compete; otherwise 'SKIP'.\n\n"
         f"Target keyword: {keyword}\n"
         f"SERP JSON:\n{serp_json}\n"
     )
@@ -168,8 +174,11 @@ def audit_serp_with_gemini(
         client_factory=client_factory,
     )
 
-    # Preserve exact input keyword string to prevent casing drift.
-    audit = audit.model_copy(update={"keyword": keyword})
+    # Preserve exact input keyword string and enforce SKIP when tool intent is unclear or widget blocks clicks.
+    updates: dict[str, Any] = {"keyword": keyword}
+    if not audit.has_clear_tool_intent or audit.google_widget_blocks_clicks:
+        updates["verdict"] = "SKIP"
+    audit = audit.model_copy(update=updates)
     cache.set(
         cache_key,
         audit.model_dump(),
@@ -200,6 +209,7 @@ def run_serp_audit(
     gemini_api_key: str | None = None,
     session: requests.Session | None = None,
     genai_client_factory: Callable[[str], Any] = default_genai_client_factory,
+    gemini_delay_sec: float = config.GEMINI_DELAY_SEC,
 ) -> dict[str, Any]:
     """Run Stage 3 Serper fetch + Gemini SERP audit for top surviving candidates."""
     in_file = Path(input_path or config.TREND_FILTERED_PATH)
@@ -244,6 +254,8 @@ def run_serp_audit(
             gemini_cache_hits += 1
         else:
             gemini_calls += 1
+            if gemini_delay_sec > 0:
+                time.sleep(gemini_delay_sec)
 
         opportunities.append(
             {
