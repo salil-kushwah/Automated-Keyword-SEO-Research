@@ -306,10 +306,12 @@ def compute_composite_score(
     trend_slope = str(row.get("trend_slope", "unknown"))
     trend_points = config.TREND_POINTS.get(trend_slope, 0.0)
 
-    rpm_tier = str(row.get("estimated_rpm_tier", "Low"))
-    rpm_points = config.RPM_POINTS.get(rpm_tier, 0.0)
+    cpc_raw = row.get("cpc")
+    value_points = config.compute_cpc_value_points(
+        None if (cpc_raw is None or (isinstance(cpc_raw, float) and math.isnan(cpc_raw))) else float(cpc_raw)
+    )
 
-    return round(comp_points + demand_points + trend_points + rpm_points, 2)
+    return round(comp_points + demand_points + trend_points + value_points, 2)
 
 
 def _evaluate_verdict(
@@ -390,6 +392,7 @@ def rank_opportunities_dataframe(
         "monthly_searches",
         "cpc",
         "demand_source",
+        "value_source",
         "estimated_rpm_tier",
         "execution_type",
         "google_widget_blocks_clicks",
@@ -474,11 +477,12 @@ def rank_opportunities_dataframe(
             competition_score=comp_score,
             monthly_searches=monthly_val,
         )
-        rpm_tier = (
-            config.get_industry_rpm_tier(industry)
-            if industry in config.INDUSTRY_CONFIGS
-            else str(audit.get("estimated_rpm_tier") or "Low")
-        )
+        if cpc_val is not None:
+            rpm_tier = config.classify_cpc_value_tier(cpc_val)
+            value_source = "google_keyword_planner_cpc"
+        else:
+            rpm_tier = "assumed"
+            value_source = "assumed"
 
         flat = {
             "keyword": keyword,
@@ -492,6 +496,7 @@ def rank_opportunities_dataframe(
             "monthly_searches": monthly_val,
             "cpc": cpc_val,
             "demand_source": demand_source,
+            "value_source": value_source,
             "estimated_rpm_tier": rpm_tier,
             "execution_type": audit.get("execution_type", "Oracle-Backend"),
             "google_widget_blocks_clicks": bool(audit.get("google_widget_blocks_clicks", False)),
@@ -702,7 +707,7 @@ def render_blueprint_markdown(
         "benchmarked per industry and scaled to a shared anchor), and organic SERPs/widgets come from Serper.dev. "
         "**Competition (`competition_score`) and intent/navigational flags are derived from Gemini model "
         "classifications of each SERP result, not measured traffic or backlink difficulty.** "
-        "**`estimated_rpm_tier` is a configured business assumption per industry in `config.py`, not measured ad RPM.**",
+        "**Value (`estimated_rpm_tier`) uses measured Google Keyword Planner CPC when available; otherwise it is marked `'assumed'` and earns 0 points.**",
         "",
         "## Executive Summary",
         "",

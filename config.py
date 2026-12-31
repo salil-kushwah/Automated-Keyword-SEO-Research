@@ -574,21 +574,48 @@ SITEMAP_NON_TOOL_SLUGS: set[str] = {
     "tr",
 }
 
-# Stage 4: Deterministic ranking (45 competition + 45 BUILD percentile demand + 5 trend + 5 RPM = 100 max)
+# Stage 4: Deterministic ranking (45 competition + 45 percentile demand + 5 trend + 5 CPC value = 100 max)
 TOP_BLUEPRINT_COUNT = 30
 COMPETITION_MAX_POINTS = 45.0
 DEMAND_MAX_POINTS = 45.0
+VALUE_MAX_POINTS = 5.0
+CPC_FULL_SCORE_USD = 5.0
 TREND_POINTS: dict[str, float] = {
     "growing": 5.0,
     "stable": 2.5,
     "declining": 0.0,
     "unknown": 0.0,
 }
-RPM_POINTS: dict[str, float] = {
-    "High": 5.0,
-    "Medium": 2.5,
-    "Low": 0.0,
-}
+
+
+def compute_cpc_value_points(cpc: float | None) -> float:
+    """Return 0..VALUE_MAX_POINTS from real CPC, or 0.0 when CPC is absent."""
+    if cpc is None:
+        return 0.0
+    try:
+        val = float(cpc)
+    except (TypeError, ValueError):
+        return 0.0
+    if val != val or val <= 0:  # NaN or <= 0
+        return 0.0
+    return round(min(VALUE_MAX_POINTS, (val / CPC_FULL_SCORE_USD) * VALUE_MAX_POINTS), 2)
+
+
+def classify_cpc_value_tier(cpc: float | None) -> str:
+    """Return CPC-derived value label or `'assumed'` when no real CPC exists."""
+    if cpc is None:
+        return "assumed"
+    try:
+        val = float(cpc)
+    except (TypeError, ValueError):
+        return "assumed"
+    if val != val or val < 0:
+        return "assumed"
+    if val >= 3.0:
+        return f"CPC ${val:.2f} (High)"
+    if val >= 1.0:
+        return f"CPC ${val:.2f} (Medium)"
+    return f"CPC ${val:.2f} (Low)"
 
 
 def get_selected_industries(industry: str = "all") -> list[str]:

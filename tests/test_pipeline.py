@@ -778,12 +778,13 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
     assert "Creator & SaaS Fee Calculators" in md_text
     assert "`stripe fee calculator`" in md_text
     assert "widget blocked calc" not in md_text
-    assert "configured business assumption per industry" in md_text
+    assert "measured Google Keyword Planner CPC" in md_text
 
 
 def test_step4_empty_build_df_and_rebalanced_weights(tmp_path: Path) -> None:
     assert config.COMPETITION_MAX_POINTS == 45.0
     assert config.DEMAND_MAX_POINTS == 45.0
+    assert config.VALUE_MAX_POINTS == 5.0
     assert config.MIN_BUILD_INTEREST == 5.0
     assert config.SERPER_NUM_RESULTS == 10
     assert config.MAX_SERP_CANDIDATES_PER_INDUSTRY == 25
@@ -792,21 +793,33 @@ def test_step4_empty_build_df_and_rebalanced_weights(tmp_path: Path) -> None:
     assert config.INDUSTRY_CONFIGS["fintech_freelance"]["benchmark"] == "paypal fee calculator"
     assert config.INDUSTRY_CONFIGS["ecommerce_shipping"]["benchmark"] == "paypal fee calculator"
     assert config.INDUSTRY_CONFIGS["audio_video"]["benchmark"] == "paypal fee calculator"
-    assert config.INDUSTRY_CONFIGS["fintech_freelance"]["rpm_tier"] == "High"
 
-    score = compute_composite_score(
+    # Without real CPC, value points = 0 (0.8*45 + 1.0*45 + 5 + 0 = 86.0); with $5.00 CPC -> 91.0
+    score_no_cpc = compute_composite_score(
         {
             "competition_score": 8.0,
             "cross_industry_interest": 1000.0,
             "normalized_interest": 1000.0,
             "trend_slope": "growing",
-            "estimated_rpm_tier": "High",
+            "estimated_rpm_tier": "assumed",
             "verdict": "BUILD",
         },
         build_demands=[25.0, 200.0, 1000.0],
     )
-    # 0.8*45 + 1.0*45 (top BUILD percentile, uncapped!) + 5 + 5 = 91.0
-    assert score == 91.0
+    assert score_no_cpc == 86.0
+
+    score_with_cpc = compute_composite_score(
+        {
+            "competition_score": 8.0,
+            "cross_industry_interest": 1000.0,
+            "normalized_interest": 1000.0,
+            "trend_slope": "growing",
+            "cpc": 5.0,
+            "verdict": "BUILD",
+        },
+        build_demands=[25.0, 200.0, 1000.0],
+    )
+    assert score_with_cpc == 91.0
 
     audited_path = tmp_path / "3_audited_opportunities.json"
     csv_path = tmp_path / "output" / "winning_tools.csv"
@@ -1653,15 +1666,15 @@ def test_low_demand_stale_year_and_industry_rpm_tier(
     assert verdicts["unmeasured calc"] == "UNKNOWN_DEMAND"
     assert verdicts[f"quarterly tax calculator {injected_year - 2}"] == "SKIP"
     assert verdicts[f"fee calculator {injected_year - 1}"] == "SKIP"
-    # audio_video uses configured Low even though dev_ai uses High.
-    assert rpms["audio bitrate calc"] == "Low"
-    assert rpms["weak cross calc"] == "High"
+    # Without real CPC, estimated_rpm_tier must be marked "assumed" (never fake High/Low per industry).
+    assert rpms["audio bitrate calc"] == "assumed"
+    assert rpms["weak cross calc"] == "assumed"
 
     md_text = md_path.read_text(encoding="utf-8")
     assert "audio bitrate calc" in md_text
     assert "weak cross calc" not in md_text
     assert "unmeasured calc" not in md_text
-    assert "configured business assumption per industry" in md_text
+    assert "assumed" in md_text
     assert "not measured traffic or backlink difficulty" in md_text
 
 
@@ -3144,6 +3157,51 @@ def test_gkp_csv_import_and_candidate_verdict_ceiling(tmp_path: Path) -> None:
     imported = import_gkp_csv(utf8_csv, output_path=tmp_path / "gkp_merged.json")
     assert imported["keywords"]["cron generator"]["monthly_searches"] == 3200
     assert imported["keywords"]["cron generator"]["cpc"] == pytest.approx(1.75)
+
+
+def test_cpc_value_scoring_and_assumed_zero_points() -> None:
+    """Item 8: Real CPC earns 0..5 value points; missing CPC shows 'assumed' and earns 0 points."""
+    base_audit = _make_v3_audit("tool", verdict="BUILD", categories=["forum", "article"]).model_dump()
+    opps = [
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "high cpc fintech tool",
+            "industry": "fintech_freelance",
+            "monthly_searches": 1000,
+            "cpc": 5.0,
+            "trend_slope": "stable",
+            "audit": base_audit,
+        },
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "no cpc fintech tool",
+            "industry": "fintech_freelance",
+            "monthly_searches": 1000,
+            "trend_slope": "stable",
+            "audit": base_audit,
+        },
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "no cpc audio tool",
+            "industry": "audio_video",
+            "monthly_searches": 1000,
+            "trend_slope": "stable",
+            "audit": base_audit,
+        },
+    ]
+    df = rank_opportunities_dataframe(opps)
+    by_kw = df.set_index("keyword").to_dict(orient="index")
+
+    assert by_kw["high cpc fintech tool"]["value_source"] == "google_keyword_planner_cpc"
+    assert "CPC $5.00" in by_kw["high cpc fintech tool"]["estimated_rpm_tier"]
+    assert by_kw["no cpc fintech tool"]["value_source"] == "assumed"
+    assert by_kw["no cpc fintech tool"]["estimated_rpm_tier"] == "assumed"
+    assert by_kw["no cpc audio tool"]["estimated_rpm_tier"] == "assumed"
+    # High-RPM industry without CPC must NOT outscore Low-RPM industry without CPC!
+    assert by_kw["no cpc fintech tool"]["composite_score"] == by_kw["no cpc audio tool"]["composite_score"]
+    # Real $5 CPC adds exactly 5.0 points over assumed (0 points) for identical competition/demand/trend.
+    assert by_kw["high cpc fintech tool"]["composite_score"] - by_kw["no cpc fintech tool"]["composite_score"] == pytest.approx(5.0)
+
 
 
 
