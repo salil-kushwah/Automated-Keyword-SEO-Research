@@ -84,24 +84,32 @@ def compute_competition_score(
 def make_serper_cache_key(
     keyword: str,
     gl: str = config.SERPER_GL,
-) -> dict[str, str]:
-    """Create country-aware cache key for Serper without invalidating `num=5` caches."""
-    return {"q": keyword, "gl": gl.lower()}
+    num_results: int = config.SERPER_NUM_RESULTS,
+) -> dict[str, Any]:
+    """Create country- and result-count-aware cache key for Serper."""
+    return {"q": keyword, "gl": gl.lower(), "num": int(num_results)}
 
 
 def get_cached_serp(
     keyword: str,
     cache: DiskCache,
     gl: str = config.SERPER_GL,
+    num_results: int = config.SERPER_NUM_RESULTS,
 ) -> dict[str, Any] | None:
-    """Lookup Serper cache by `(q, gl)` with legacy US bare-string fallback."""
-    structured = cache.get(make_serper_cache_key(keyword, gl=gl))
+    """Lookup Serper cache by `(q, gl, num)` without reusing mismatched `num=5` caches."""
+    structured = cache.get(make_serper_cache_key(keyword, gl=gl, num_results=num_results))
     if isinstance(structured, dict):
         return structured
     if gl.lower() == "us":
-        legacy = cache.get(keyword)
-        if isinstance(legacy, dict):
-            return legacy
+        legacy_env = cache.get_envelope(keyword)
+        if isinstance(legacy_env, dict):
+            legacy_resp = legacy_env.get("response")
+            legacy_meta = legacy_env.get("metadata") or {}
+            legacy_num = legacy_meta.get("num")
+            if isinstance(legacy_resp, dict) and legacy_num is not None and int(legacy_num) == int(num_results):
+                return legacy_resp
+            if isinstance(legacy_resp, dict) and legacy_num is None and int(num_results) == 5:
+                return legacy_resp
     return None
 
 
@@ -185,8 +193,8 @@ def fetch_serper_serp(
     gl: str = config.SERPER_GL,
     num_results: int = config.SERPER_NUM_RESULTS,
 ) -> tuple[dict[str, Any], bool]:
-    """Fetch SERP from Serper.dev using country-aware MD5 cache."""
-    cached = get_cached_serp(keyword, cache=cache, gl=gl)
+    """Fetch SERP from Serper.dev using country- and result-count-aware MD5 cache."""
+    cached = get_cached_serp(keyword, cache=cache, gl=gl, num_results=num_results)
     if cached is not None:
         return cached, True
 
@@ -215,7 +223,7 @@ def fetch_serper_serp(
     response.raise_for_status()
     data = response.json()
     cache.set(
-        make_serper_cache_key(keyword, gl=gl),
+        make_serper_cache_key(keyword, gl=gl, num_results=num_results),
         data,
         metadata={"endpoint": config.SERPER_URL, "gl": gl, "num": num_results},
     )

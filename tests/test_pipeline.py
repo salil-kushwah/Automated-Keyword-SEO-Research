@@ -1503,11 +1503,12 @@ def test_locale_cache_keys_and_legacy_us_fallback(tmp_path: Path) -> None:
     assert get_cached_autocomplete("json parser", ac_cache, gl="gb", hl="en") is None
 
     serp_cache = DiskCache(tmp_path / "cache", namespace="serper")
-    legacy_payload = {"organic": [{"position": 1, "link": "https://a.example/x"}]}
-    serp_cache.set("regex tool", legacy_payload)
-    # Must read legacy US cache regardless of SERPER_NUM_RESULTS=10 (key omits `num`).
-    assert get_cached_serp("regex tool", serp_cache, gl="us") == legacy_payload
-    assert get_cached_serp("regex tool", serp_cache, gl="ca") is None
+    legacy_payload_5 = {"organic": [{"position": i, "link": f"https://a.example/{i}"} for i in range(1, 6)]}
+    serp_cache.set("regex tool", legacy_payload_5, metadata={"gl": "us", "num": 5})
+    # Legacy num=5 cache must only match num_results=5, never num_results=10.
+    assert get_cached_serp("regex tool", serp_cache, gl="us", num_results=5) == legacy_payload_5
+    assert get_cached_serp("regex tool", serp_cache, gl="us", num_results=10) is None
+    assert get_cached_serp("regex tool", serp_cache, gl="ca", num_results=5) is None
 
 
 def test_low_demand_stale_year_and_industry_rpm_tier(
@@ -2684,6 +2685,85 @@ def test_domain_strength_counts_for_all_result_categories() -> None:
     )
     assert df.loc[0, "competition_score"] == pytest.approx(2.5)
     assert df.loc[0, "verdict"] == "SKIP"
+
+
+def test_cache_ttl_expiry_per_source_and_serper_num_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 4: DiskCache enforces per-namespace max age and Serper cache key includes `num`."""
+    from datetime import datetime, timedelta, timezone
+    import utils.cache as cache_mod
+    from pipeline.step2_trends import _read_trends_cache_entry, make_batch_cache_key
+    from pipeline.step3_serp_audit import fetch_serper_serp, make_serper_cache_key
+
+    base_now = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(cache_mod, "get_utc_now", lambda: base_now)
+
+    serp_cache = DiskCache(tmp_path / "cache", namespace="serper")
+    ac_cache = DiskCache(tmp_path / "cache", namespace="autocomplete")
+    tr_cache = DiskCache(tmp_path / "cache", namespace="trends")
+
+    assert serp_cache.max_age_days == config.CACHE_MAX_AGE_DAYS["serper"]
+    assert ac_cache.max_age_days == config.CACHE_MAX_AGE_DAYS["autocomplete"]
+
+    # Serper keys with num=5 vs num=10 are distinct and must not collide.
+    k5 = make_serper_cache_key("jwt decoder", gl="us", num_results=5)
+    k10 = make_serper_cache_key("jwt decoder", gl="us", num_results=10)
+    assert k5 != k10
+    serp_cache.set(k5, {"organic": [{"position": 1}]}, metadata={"num": 5})
+
+    mock_session = MagicMock()
+    mock_session.post.return_value = MagicMock(
+        json=lambda: {"organic": [{"position": i, "link": f"https://ex{i}.com"} for i in range(1, 11)]}
+    )
+    # Requesting num=10 must miss the num=5 entry and call Serper API once.
+    res10, from_cache_10 = fetch_serper_serp(
+        "jwt decoder",
+        serp_cache,
+        serper_api_key="test-key",
+        session=mock_session,
+        gl="us",
+        num_results=10,
+    )
+    assert from_cache_10 is False
+    assert len(res10["organic"]) == 10
+    assert mock_session.post.call_count == 1
+
+    # Immediate re-fetch with num=10 hits cache.
+    _, from_cache_10_again = fetch_serper_serp(
+        "jwt decoder",
+        serp_cache,
+        serper_api_key="test-key",
+        session=mock_session,
+        gl="us",
+        num_results=10,
+    )
+    assert from_cache_10_again is True
+
+    # Seed autocomplete (30d TTL) and trends (14d TTL) at base_now.
+    ac_cache.set("jwt generator", {"suggestions": ["jwt generator"]})
+    tr_key = make_batch_cache_key(["jwt generator"])
+    tr_cache.set(tr_key, {"series": {"jwt generator": [20.0] * 104}}, metadata={"complete_weeks_only": True})
+
+    # Advance clock 15 days -> serper (14d) & trends (14d) expire, autocomplete (30d) stays valid.
+    monkeypatch.setattr(cache_mod, "get_utc_now", lambda: base_now + timedelta(days=15))
+    assert get_cached_serp("jwt decoder", serp_cache, gl="us", num_results=10) is None
+    assert _read_trends_cache_entry(tr_cache, tr_key)[0] is None
+    assert ac_cache.get("jwt generator") == {"suggestions": ["jwt generator"]}
+
+    # Advance clock 31 days -> autocomplete (30d) also expires.
+    monkeypatch.setattr(cache_mod, "get_utc_now", lambda: base_now + timedelta(days=31))
+    assert ac_cache.get("jwt generator") is None
+
+    # Cache file lacking cached_at is treated as expired when TTL > 0.
+    ac_cache.set("no ts", {"ok": True})
+    p = ac_cache.path_for("no ts")
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    raw.pop("cached_at", None)
+    p.write_text(json.dumps(raw), encoding="utf-8")
+    assert ac_cache.get("no ts") is None
+
 
 
 

@@ -225,18 +225,11 @@ def _read_trends_cache_entry(
     cache: DiskCache,
     cache_key: dict[str, Any],
 ) -> tuple[dict[str, list[float]] | None, bool]:
-    """Read Trends cache entry, ignoring empty `[]` payloads from prior failures.
+    """Read Trends cache entry respecting cache TTL and ignoring empty `[]` payloads.
 
     Returns `(series_map_or_None, complete_weeks_only)`.
     """
-    path = cache.path_for(cache_key)
-    if not path.exists():
-        return None, True
-    try:
-        envelope = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None, True
-
+    envelope = cache.get_envelope(cache_key)
     if not isinstance(envelope, dict):
         return None, True
     response = envelope.get("response")

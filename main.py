@@ -303,7 +303,12 @@ def run_dry_run(
             for item in candidates:
                 per_ind_counts[str(item.get("industry") or "general")] += 1
                 kw = item["keyword"]
-                cached_serp = get_cached_serp(kw, serper_cache)
+                cached_serp = get_cached_serp(
+                    kw,
+                    serper_cache,
+                    gl=config.SERPER_GL,
+                    num_results=config.SERPER_NUM_RESULTS,
+                )
                 if cached_serp is not None:
                     serper_hits += 1
                     serp_summary = extract_serp_summary(cached_serp)

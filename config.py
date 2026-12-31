@@ -15,6 +15,22 @@ DATA_DIR = BASE_DIR / "data"
 CACHE_DIR = DATA_DIR / "cache"
 OUTPUT_DIR = BASE_DIR / "output"
 
+# Per-source disk cache max age in days (`None` disables TTL expiry).
+CACHE_MAX_AGE_DAYS: dict[str, int | None] = {
+    "autocomplete": 30,
+    "trends": 14,
+    "serper": 14,
+    "gemini": 30,
+    "sitemaps": 30,
+    "blueprint": 30,
+}
+
+
+def get_cache_max_age_days(namespace: str) -> float | None:
+    """Return configured max cache age in days for `namespace`, or None if unrestricted."""
+    clean = namespace.strip().strip("/\\")
+    return CACHE_MAX_AGE_DAYS.get(clean)
+
 RAW_KEYWORDS_PATH = DATA_DIR / "1_raw_keywords.json"
 TREND_FILTERED_PATH = DATA_DIR / "2_trend_filtered.json"
 AUDITED_OPPORTUNITIES_PATH = DATA_DIR / "3_audited_opportunities.json"
