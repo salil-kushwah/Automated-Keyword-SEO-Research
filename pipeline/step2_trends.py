@@ -9,17 +9,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-import requests
-from pytrends import exceptions as pytrends_exceptions
 from pytrends.request import TrendReq
 
 import config
 from utils.cache import DiskCache
 from utils.storage import atomic_write_json, merge_industry_records
 from utils.trends_provider import (
+    CsvTrendsProvider,
     PytrendsProvider,
     TrendsProvider,
+    TrendsProviderError,
     extract_complete_series_from_df,
+    format_pytrends_failure_message,
+    is_rate_limit_error,
+    is_transient_network_error,
 )
 
 
@@ -29,6 +32,9 @@ class TrendsRateLimitError(RuntimeError):
 
 class _TrendReqAdapter:
     """Adapter wrapping a legacy `TrendReq` factory into the `TrendsProvider` protocol."""
+
+    source_name = "google_trends"
+    is_local = False
 
     def __init__(self, factory: Callable[[], TrendReq]) -> None:
         self._factory = factory
@@ -187,22 +193,8 @@ def analyze_interest_series(
     }
 
 
-def _is_rate_limit_error(exc: Exception) -> bool:
-    """Detect HTTP 429 / TooManyRequestsError from pytrends or requests."""
-    if isinstance(exc, pytrends_exceptions.TooManyRequestsError):
-        return True
-    response = getattr(exc, "response", None)
-    if response is not None and getattr(response, "status_code", None) == 429:
-        return True
-    return "429" in str(exc)
-
-
-def _is_transient_network_error(exc: Exception) -> bool:
-    """Detect transient timeout/connection errors from Google Trends."""
-    if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
-        return True
-    msg = str(exc).lower()
-    return "timed out" in msg or "connection aborted" in msg
+_is_rate_limit_error = is_rate_limit_error
+_is_transient_network_error = is_transient_network_error
 
 
 def default_trendreq_factory() -> TrendReq:
@@ -265,15 +257,17 @@ def fetch_trends_batch(
     Returns `(series_map, from_cache, active_provider, is_empty, complete_weeks_only)`.
     Empty responses are NOT written to cache.
     """
+    is_local_provider = bool(getattr(trends_provider, "is_local", False))
     cache_key = make_batch_cache_key(
         batch_keywords,
         timeframe=timeframe,
         geo=geo,
         benchmark_keyword=benchmark_keyword,
     )
-    cached_series, complete_only = _read_trends_cache_entry(cache, cache_key)
-    if cached_series is not None:
-        return cached_series, True, trends_provider, False, complete_only
+    if not is_local_provider:
+        cached_series, complete_only = _read_trends_cache_entry(cache, cache_key)
+        if cached_series is not None:
+            return cached_series, True, trends_provider, False, complete_only
 
     kw_list = (
         list(dict.fromkeys([*batch_keywords, benchmark_keyword]))
@@ -281,10 +275,11 @@ def fetch_trends_batch(
         else list(batch_keywords)
     )
     provider = _resolve_provider(trends_provider, trendreq_factory, hl=hl)
+    is_local_provider = bool(getattr(provider, "is_local", False))
     last_exc: Exception | None = None
 
     for attempt in range(max_retries + 1):
-        if delay_sec > 0:
+        if delay_sec > 0 and not is_local_provider:
             time.sleep(delay_sec)
         try:
             series_map, is_empty = provider.fetch_interest_over_time(
@@ -295,23 +290,26 @@ def fetch_trends_batch(
             if is_empty or not series_map or all(not v for v in series_map.values()):
                 return {kw: [] for kw in kw_list}, False, provider, True, True
 
-            cache.set(
-                cache_key,
-                {"series": series_map, "benchmark_keyword": benchmark_keyword},
-                metadata={
-                    "timeframe": timeframe,
-                    "geo": geo,
-                    "benchmark_keyword": benchmark_keyword,
-                    "complete_weeks_only": True,
-                },
-            )
+            if not is_local_provider:
+                cache.set(
+                    cache_key,
+                    {"series": series_map, "benchmark_keyword": benchmark_keyword},
+                    metadata={
+                        "timeframe": timeframe,
+                        "geo": geo,
+                        "benchmark_keyword": benchmark_keyword,
+                        "complete_weeks_only": True,
+                    },
+                )
             return series_map, False, provider, False, True
+        except TrendsProviderError:
+            raise
         except Exception as exc:  # noqa: BLE001 - handle pytrends/requests 429 & timeouts
             last_exc = exc
-            is_rl = _is_rate_limit_error(exc)
-            is_net = _is_transient_network_error(exc)
+            is_rl = is_rate_limit_error(exc)
+            is_net = is_transient_network_error(exc)
             if not (is_rl or is_net):
-                raise
+                raise TrendsProviderError(format_pytrends_failure_message(exc)) from exc
             if attempt >= max_retries:
                 raise TrendsRateLimitError(
                     f"Google Trends request failed after {max_retries} retries: {exc}"
@@ -787,6 +785,7 @@ def _evaluate_batches(
                     "trend_slope_value": 0.0,
                     "trend_slope": "unknown",
                     "demand_status": "unknown",
+                    "demand_source": "unknown",
                     "normalized_interest": None,
                     "cross_industry_interest": None,
                     "benchmark_keyword": benchmark_keyword,
@@ -942,6 +941,11 @@ def _evaluate_batches(
                     cross_interest = _apply_anchor_scale(norm_interest, anchor_scale)
 
             max_candidate_peak = max(max_candidate_peak, metrics["peak_interest"])
+            source_label = (
+                "unknown"
+                if metrics.get("demand_status") == "unknown"
+                else str(getattr(active_provider, "source_name", "google_trends"))
+            )
             record = {
                 "schema_version": config.DATA_SCHEMA_VERSION,
                 "keyword": kw,
@@ -950,6 +954,7 @@ def _evaluate_batches(
                 "modifier": item.get("modifier", ""),
                 "source_queries": item.get("source_queries", []),
                 **metrics,
+                "demand_source": source_label,
                 "normalized_interest": norm_interest,
                 "cross_industry_interest": cross_interest,
                 "benchmark_keyword": benchmark_keyword,
@@ -1055,6 +1060,7 @@ def run_trends_filter(
     bridge_terms: list[str] | None = None,
     geo: str = config.TRENDS_GEO,
     hl: str = config.TRENDS_HL,
+    trends_csv: Path | None = None,
 ) -> dict[str, Any]:
     """Run Stage 2 per-industry & anchor-scaled Google Trends filtering."""
     in_file = Path(input_path or config.RAW_KEYWORDS_PATH)
@@ -1065,6 +1071,8 @@ def run_trends_filter(
     grouped = group_keywords_by_industry(raw_keywords)
 
     provider = trends_provider
+    if provider is None and trends_csv is not None:
+        provider = CsvTrendsProvider.from_csv(Path(trends_csv))
     trusted_vs_anchor: dict[str, float] = {global_anchor: 1.0}
     failed_bridges: set[str] = set()
     anchor_scales, a_hits, a_calls, provider, hit_rate_limit = compute_industry_anchor_scales(
@@ -1232,5 +1240,8 @@ def run_trends_filter(
     )
     payload["geo"] = geo
     payload["hl"] = hl
+    payload["trends_provider"] = str(getattr(provider, "source_name", "google_trends"))
+    if trends_csv is not None:
+        payload["trends_csv"] = str(trends_csv)
     atomic_write_json(out_file, payload)
     return payload

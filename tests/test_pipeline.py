@@ -3625,6 +3625,94 @@ def test_empty_seeds_reported_and_locale_configurable(tmp_path: Path, capsys: py
     assert "locale=ca/fr" in captured.out
 
 
+def test_pytrends_clear_failure_message_and_csv_trends_backup_provider(tmp_path: Path) -> None:
+    """Broken archived pytrends errors raise a clear actionable message and CSV backup works offline."""
+    from utils.trends_provider import CsvTrendsProvider, PytrendsProvider, TrendsProviderError
+
+    # 1) Direct PytrendsProvider wraps non-429 upstream breakages with clear --trends-csv guidance.
+    class BrokenTrendReq:
+        def build_payload(self, kw_list, timeframe, geo):
+            del kw_list, timeframe, geo
+
+        def interest_over_time(self):
+            raise KeyError("default")
+
+    provider = PytrendsProvider()
+    with patch("utils.trends_provider.TrendReq", return_value=BrokenTrendReq()):
+        with pytest.raises(TrendsProviderError, match="pytrends is archived") as exc_info:
+            provider.fetch_interest_over_time(["dns lookup"], "today 5-y", "US")
+        assert "--trends-csv" in str(exc_info.value)
+
+    # 2) Step 2 surfaces TrendsProviderError from broken TrendReq without masking or crashing silently.
+    raw_path = config.RAW_KEYWORDS_PATH
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_text(
+        json.dumps(
+            {
+                "schema_version": config.DATA_SCHEMA_VERSION,
+                "keywords": [
+                    {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
+                        "keyword": "dmarc record checker",
+                        "industry": "infra_dns",
+                        "seed": "dmarc",
+                        "modifier": "checker",
+                    },
+                    {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
+                        "keyword": "missing niche tool",
+                        "industry": "infra_dns",
+                        "seed": "dmarc",
+                        "modifier": "tool",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(TrendsProviderError, match="pytrends is archived"):
+        run_trends_filter(
+            input_path=raw_path,
+            industry="infra_dns",
+            trendreq_factory=BrokenTrendReq,
+            delay_sec=0,
+        )
+
+    # 3) CsvTrendsProvider parses Google Trends multiTimeline.csv (preamble, region suffix, <1 -> 0.5).
+    csv_path = tmp_path / "multiTimeline.csv"
+    lines = ["Category: All categories", "", "Week,dns lookup: (United States),dmarc record checker: (United States),tiny query: (United States)"]
+    for week_idx in range(110):
+        # First 52 weeks vs recent 52 weeks: dmarc record checker grows cleanly
+        checker_val = 20 if week_idx < 58 else 40
+        lines.append(f"2024-01-{week_idx + 1:02d},60,{checker_val},<1")
+    csv_path.write_text("\n".join(lines), encoding="utf-8")
+
+    csv_provider = CsvTrendsProvider.from_csv(csv_path)
+    series_map, is_empty = csv_provider.fetch_interest_over_time(
+        ["dmarc record checker", "tiny query", "dns lookup"], "today 5-y", "US"
+    )
+    assert is_empty is False
+    assert len(series_map["dmarc record checker"]) == 110
+    assert series_map["tiny query"][0] == pytest.approx(0.5)
+
+    # 4) CLI --step 2 --trends-csv works completely offline even when pytrends would crash.
+    with patch("utils.trends_provider.TrendReq", side_effect=AssertionError("Must not touch pytrends")):
+        rc = cli.main(["--step", "2", "--industry", "infra_dns", "--trends-csv", str(csv_path)])
+    assert rc == 0
+
+    saved = json.loads(config.TREND_FILTERED_PATH.read_text(encoding="utf-8"))
+    assert saved["trends_provider"] == "trends_csv"
+    by_kw = {c["keyword"]: c for c in saved["candidates"]}
+    assert by_kw["dmarc record checker"]["demand_status"] == "measured"
+    assert by_kw["dmarc record checker"]["demand_source"] == "trends_csv"
+    assert by_kw["dmarc record checker"]["trend_slope"] == "growing"
+    assert by_kw["dmarc record checker"]["normalized_interest"] > 0
+    assert by_kw["missing niche tool"]["demand_status"] == "unknown"
+    assert by_kw["missing niche tool"]["demand_source"] == "unknown"
+    assert by_kw["missing niche tool"]["normalized_interest"] is None
+
+
+
 
 
 

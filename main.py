@@ -57,6 +57,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to a Google Keyword Planner CSV/TSV export (imports monthly searches & CPC into data/gkp_keywords.json).",
     )
     parser.add_argument(
+        "--trends-csv",
+        type=Path,
+        default=None,
+        help="Path to a Google Trends CSV export (multiTimeline.csv or keyword,avg_interest backup) when pytrends fails.",
+    )
+    parser.add_argument(
         "--country",
         "--gl",
         dest="country",
@@ -522,6 +528,7 @@ def run_pipeline(
     wave2: bool = False,
     dry_run: bool = False,
     gkp_csv: Path | None = None,
+    trends_csv: Path | None = None,
     country: str | None = None,
     language: str | None = None,
 ) -> dict[str, Any]:
@@ -579,13 +586,17 @@ def run_pipeline(
     if "2" in steps:
         print(
             f"[Step 2] Checking per-industry benchmarked 5-year demand "
-            f"(industry={industry}, geo={locale['trends_geo']}, hl={locale['trends_hl']})..."
+            f"(industry={industry}, geo={locale['trends_geo']}, hl={locale['trends_hl']}"
+            + (f", trends_csv={trends_csv}" if trends_csv is not None else "")
+            + ")..."
         )
-        res2 = (
-            run_trends_filter(industry=industry, geo=locale["trends_geo"], hl=locale["trends_hl"])
-            if locale_overridden
-            else run_trends_filter(industry=industry)
-        )
+        step2_kwargs: dict[str, Any] = {}
+        if locale_overridden:
+            step2_kwargs["geo"] = locale["trends_geo"]
+            step2_kwargs["hl"] = locale["trends_hl"]
+        if trends_csv is not None:
+            step2_kwargs["trends_csv"] = trends_csv
+        res2 = run_trends_filter(industry=industry, **step2_kwargs)
         results["step2"] = res2
         print(
             f"[Step 2] Done: {res2['surviving_count']} surviving / {res2['total_input_keywords']} total "
@@ -651,6 +662,7 @@ def main(argv: list[str] | None = None) -> int:
             wave2=args.wave2,
             dry_run=args.dry_run,
             gkp_csv=args.gkp_csv,
+            trends_csv=args.trends_csv,
             country=args.country,
             language=args.language,
         )
