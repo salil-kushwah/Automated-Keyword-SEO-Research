@@ -103,11 +103,12 @@ def _extract_top_urls(rec: dict[str, Any], limit: int = 5) -> set[str]:
     """Return normalized URLs from the top `limit` organic SERP results."""
     raw_results = rec.get("organic_results") or []
     if raw_results:
-        return {
-            _normalize_url_for_dedup(r["link"])
+        urls = {
+            _normalize_url_for_dedup(str(r.get("link") or r.get("url") or ""))
             for r in raw_results[:limit]
-            if isinstance(r, dict) and r.get("link")
+            if isinstance(r, dict) and (r.get("link") or r.get("url"))
         }
+        return {u for u in urls if u}
     return {
         _normalize_url_for_dedup(str(u))
         for u in (rec.get("top_urls") or [])[:limit]
@@ -164,9 +165,9 @@ def _extract_item_domains(rec: dict[str, Any], audit: dict[str, Any] | None = No
     organic = rec.get("organic_results") or []
     if organic:
         return [
-            str(r.get("domain") or urlparse(str(r.get("link") or "")).netloc).lower()
+            str(r.get("domain") or urlparse(str(r.get("link") or r.get("url") or "")).netloc).lower()
             for r in organic
-            if isinstance(r, dict) and (r.get("domain") or r.get("link"))
+            if isinstance(r, dict) and (r.get("domain") or r.get("link") or r.get("url"))
         ]
     if rec.get("top_domains"):
         return [str(d).lower() for d in rec["top_domains"] if str(d).strip()]
@@ -367,17 +368,111 @@ def _compute_percentile_demand_points(
     return round(config.DEMAND_MAX_POINTS * pct, 2)
 
 
-def compute_composite_score(
+def _resolve_comp_source(audit: dict[str, Any]) -> str:
+    """Return data source label for `competition_score`."""
+    classifications = audit.get("result_classifications")
+    if isinstance(classifications, list) and classifications:
+        return "gemini_serp_classification_and_domain_rules"
+    if audit.get("competition_score") is not None or audit.get("weak_serp_score") is not None:
+        return "legacy_serp_score"
+    return "unknown"
+
+
+def _compute_row_confidence(
+    *,
+    verdict: str,
+    needs_review: bool,
+    comp_source: str,
+    demand_source: str,
+    trend_source: str,
+    value_source: str,
+    classification_count: int,
+) -> str:
+    """Classify confidence (`high`, `medium`, `low`) strictly from data completeness & flags."""
+    if (
+        needs_review
+        or verdict == "UNKNOWN_DEMAND"
+        or demand_source == "unknown"
+        or comp_source == "unknown"
+        or (0 < classification_count < 3)
+    ):
+        return "low"
+    if (
+        demand_source == "google_keyword_planner"
+        and value_source == "google_keyword_planner_cpc"
+        and comp_source == "gemini_serp_classification_and_domain_rules"
+        and trend_source != "unknown"
+    ):
+        return "high"
+    return "medium"
+
+
+def _sanitize_single_line(text: str) -> str:
+    return " ".join(str(text).replace("\r", " ").replace("\n", " ").split())
+
+
+def _format_one_line_reason(
+    *,
+    verdict: str,
+    comp_score: float,
+    monthly_val: int | None,
+    demand_source: str,
+    cross_val: float | None,
+    norm_val: float | None,
+    cpc_val: float | None,
+    reasons: list[str],
+    needs_review: bool,
+    review_reasons: list[str],
+) -> str:
+    """Format a concise single-line explanation of verdict, metrics, and any review flag."""
+    demand_metric = cross_val if cross_val is not None else norm_val
+    cpc_note = f"CPC ${cpc_val:.2f}" if cpc_val is not None else "CPC assumed (0 pts)"
+    detail = ""
+    for r in reasons:
+        clean_r = _sanitize_single_line(r)
+        if clean_r and "No Google Keyword Planner search volume" not in clean_r:
+            detail = clean_r
+            break
+
+    if verdict == "BUILD":
+        base = f"BUILD: SERP {comp_score:.1f}/10, GKP {monthly_val}/mo, {cpc_note}"
+        if detail:
+            base += f" ({detail})"
+    elif verdict == "CANDIDATE":
+        src_tag = "Trends CSV" if demand_source == "trends_csv" else "Trends"
+        val_txt = f"{demand_metric:.1f}" if demand_metric is not None else "unknown"
+        base = f"CANDIDATE: SERP {comp_score:.1f}/10, {src_tag} {val_txt}, awaiting GKP volume for BUILD"
+        if detail:
+            base += f" ({detail})"
+    elif verdict == "LOW_DEMAND":
+        if monthly_val is not None:
+            base = f"LOW_DEMAND: GKP {monthly_val}/mo below {config.MIN_BUILD_MONTHLY_SEARCHES}/mo minimum"
+        else:
+            val_txt = f"{demand_metric:.1f}" if demand_metric is not None else "0.0"
+            base = f"LOW_DEMAND: Trends demand ({val_txt}) below threshold"
+    elif verdict == "UNKNOWN_DEMAND":
+        base = "UNKNOWN_DEMAND: Unreliable/missing Trends benchmark and no GKP volume"
+    else:
+        skip_why = detail or (_sanitize_single_line(reasons[0]) if reasons else f"SERP {comp_score:.1f}/10 failed checks")
+        base = f"SKIP: {skip_why}"
+
+    if needs_review:
+        rev_txt = _sanitize_single_line(review_reasons[0]) if review_reasons else "Flagged for manual review"
+        base += f" | REVIEW: {rev_txt}"
+    return _sanitize_single_line(base)
+
+
+def compute_score_breakdown(
     row: dict[str, Any],
     build_demands: list[float] | None = None,
     candidate_demands: list[float] | None = None,
-) -> float:
-    """Compute rebalanced 0-100 score: 45 competition + 45 percentile demand + 5 trend + 5 value."""
+) -> dict[str, float]:
+    """Compute itemized 0-100 score breakdown: 45 comp + 45 demand + 5 trend + 5 value."""
     comp = row.get("competition_score")
     if comp is None:
         comp = row.get("weak_serp_score", 0.0)
     comp_val = max(0.0, min(10.0, float(comp)))
-    comp_points = (comp_val / 10.0) * config.COMPETITION_MAX_POINTS
+    comp_points = round((comp_val / 10.0) * config.COMPETITION_MAX_POINTS, 2)
 
     verdict = str(row.get("verdict", "BUILD"))
     monthly_raw = row.get("monthly_searches")
@@ -399,21 +494,47 @@ def compute_composite_score(
         )
         cohort = candidate_demands if candidate_demands is not None else build_demands
 
-    demand_points = _compute_percentile_demand_points(
-        demand_float,
-        verdict,
-        cohort,
+    demand_points = round(
+        _compute_percentile_demand_points(demand_float, verdict, cohort),
+        2,
     )
 
     trend_slope = str(row.get("trend_slope", "unknown"))
-    trend_points = config.TREND_POINTS.get(trend_slope, 0.0)
+    trend_points = round(float(config.TREND_POINTS.get(trend_slope, 0.0)), 2)
 
     cpc_raw = row.get("cpc")
-    value_points = config.compute_cpc_value_points(
-        None if (cpc_raw is None or (isinstance(cpc_raw, float) and math.isnan(cpc_raw))) else float(cpc_raw)
+    value_points = round(
+        float(
+            config.compute_cpc_value_points(
+                None
+                if (cpc_raw is None or (isinstance(cpc_raw, float) and math.isnan(cpc_raw)))
+                else float(cpc_raw)
+            )
+        ),
+        2,
     )
 
-    return round(comp_points + demand_points + trend_points + value_points, 2)
+    composite_score = round(comp_points + demand_points + trend_points + value_points, 2)
+    return {
+        "comp_points": comp_points,
+        "demand_points": demand_points,
+        "trend_points": trend_points,
+        "value_points": value_points,
+        "composite_score": composite_score,
+    }
+
+
+def compute_composite_score(
+    row: dict[str, Any],
+    build_demands: list[float] | None = None,
+    candidate_demands: list[float] | None = None,
+) -> float:
+    """Compute rebalanced 0-100 score: 45 competition + 45 percentile demand + 5 trend + 5 value."""
+    return compute_score_breakdown(
+        row,
+        build_demands=build_demands,
+        candidate_demands=candidate_demands,
+    )["composite_score"]
 
 
 def _evaluate_verdict(
@@ -478,15 +599,22 @@ def rank_opportunities_dataframe(
         "keyword",
         "variants",
         "industry",
-        "composite_score",
         "verdict",
+        "confidence",
+        "composite_score",
+        "comp_points",
+        "demand_points",
+        "trend_points",
+        "value_points",
+        "reason",
         "has_clear_tool_intent",
         "is_navigational",
         "answered_by_one_line_fact",
         "competition_score",
+        "comp_source",
         "monthly_searches",
-        "cpc",
         "demand_source",
+        "cpc",
         "value_source",
         "estimated_rpm_tier",
         "execution_type",
@@ -497,6 +625,7 @@ def rank_opportunities_dataframe(
         "peak_interest",
         "trend_slope",
         "trend_slope_value",
+        "trend_source",
         "has_answer_box",
         "has_knowledge_graph",
         "has_ai_overview",
@@ -557,16 +686,18 @@ def rank_opportunities_dataframe(
         cpc_raw = item.get("cpc")
         cpc_val = float(cpc_raw) if cpc_raw is not None else None
 
+        raw_demand_src = str(item.get("demand_source") or "")
         if monthly_val is not None:
             demand_source = (
                 "gkp_range" if item.get("monthly_searches_is_range") else "google_keyword_planner"
             )
         elif cross_val is not None and demand_status != "unknown":
-            demand_source = "google_trends"
+            demand_source = "trends_csv" if raw_demand_src == "trends_csv" else "google_trends"
         else:
             demand_source = "unknown"
 
         comp_score = _resolve_competition_score(audit)
+        comp_source = _resolve_comp_source(audit)
         verdict, is_nav, reasons, brand_review_reasons = _evaluate_verdict(
             keyword,
             audit,
@@ -584,6 +715,14 @@ def rank_opportunities_dataframe(
             rpm_tier = "assumed"
             value_source = "assumed"
 
+        trend_slope_val = str(item.get("trend_slope") or "unknown")
+        if trend_slope_val == "unknown":
+            trend_source = "unknown"
+        elif raw_demand_src == "trends_csv":
+            trend_source = "trends_csv_52w"
+        else:
+            trend_source = "google_trends_52w"
+
         merged_review_reasons = list(
             dict.fromkeys(
                 [
@@ -593,15 +732,48 @@ def rank_opportunities_dataframe(
                 ]
             )
         )
+        needs_review_flag = bool(
+            item.get("needs_review", False)
+            or audit.get("needs_review", False)
+            or merged_review_reasons
+        )
+        classification_list = audit.get("result_classifications")
+        classification_count = (
+            len(classification_list) if isinstance(classification_list, list) else 0
+        )
+        confidence = _compute_row_confidence(
+            verdict=verdict,
+            needs_review=needs_review_flag,
+            comp_source=comp_source,
+            demand_source=demand_source,
+            trend_source=trend_source,
+            value_source=value_source,
+            classification_count=classification_count,
+        )
+        one_line_reason = _format_one_line_reason(
+            verdict=verdict,
+            comp_score=comp_score,
+            monthly_val=monthly_val,
+            demand_source=demand_source,
+            cross_val=cross_val,
+            norm_val=norm_val,
+            cpc_val=cpc_val,
+            reasons=reasons,
+            needs_review=needs_review_flag,
+            review_reasons=merged_review_reasons,
+        )
         flat = {
             "keyword": keyword,
             "variants": " | ".join(item.get("variants") or []),
             "industry": industry,
             "verdict": verdict,
+            "confidence": confidence,
+            "reason": one_line_reason,
             "has_clear_tool_intent": bool(audit.get("has_clear_tool_intent", True)),
             "is_navigational": is_nav,
             "answered_by_one_line_fact": bool(audit.get("answered_by_one_line_fact", False)),
             "competition_score": comp_score,
+            "comp_source": comp_source,
             "monthly_searches": monthly_val,
             "cpc": cpc_val,
             "demand_source": demand_source,
@@ -613,18 +785,15 @@ def rank_opportunities_dataframe(
             "cross_industry_interest": cross_val,
             "avg_interest": avg_val,
             "peak_interest": float(item.get("peak_interest", 0.0)),
-            "trend_slope": str(item.get("trend_slope") or "unknown"),
+            "trend_slope": trend_slope_val,
             "trend_slope_value": float(item.get("trend_slope_value", 0.0)),
+            "trend_source": trend_source,
             "has_answer_box": bool(item.get("has_answer_box", False)),
             "has_knowledge_graph": bool(item.get("has_knowledge_graph", False)),
             "has_ai_overview": str(item.get("has_ai_overview") or "unknown").lower()
             if str(item.get("has_ai_overview") or "unknown").lower() in {"yes", "no", "unknown"}
             else "unknown",
-            "needs_review": bool(
-                item.get("needs_review", False)
-                or audit.get("needs_review", False)
-                or merged_review_reasons
-            ),
+            "needs_review": needs_review_flag,
             "review_reason": " | ".join(merged_review_reasons),
             "weakness_reasons": " | ".join(reasons),
             "top_domains": " | ".join(item.get("top_domains", [])),
@@ -648,10 +817,12 @@ def rank_opportunities_dataframe(
         and r["cross_industry_interest"] is not None
     )
     for flat in rows:
-        flat["composite_score"] = compute_composite_score(
-            flat,
-            build_demands=sorted_build_demands,
-            candidate_demands=sorted_candidate_demands,
+        flat.update(
+            compute_score_breakdown(
+                flat,
+                build_demands=sorted_build_demands,
+                candidate_demands=sorted_candidate_demands,
+            )
         )
 
     df = pd.DataFrame(rows)

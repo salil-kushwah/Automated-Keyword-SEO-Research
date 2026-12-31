@@ -3712,6 +3712,366 @@ def test_pytrends_clear_failure_message_and_csv_trends_backup_provider(tmp_path:
     assert by_kw["missing niche tool"]["normalized_interest"] is None
 
 
+def test_output_csv_breakdown_sources_confidence_reason_and_done_when(tmp_path: Path) -> None:
+    """Verify full CSV breakdown columns, per-metric data sources, confidence levels, reasons, and DONE WHEN rules."""
+    import csv
+
+    from pipeline.step4_cluster_export import SiteBlueprint
+
+    shared_top5 = [
+        {"position": 1, "domain": "tokenA.io", "url": "https://tokena.io/check"},
+        {"position": 2, "domain": "reddit.com", "url": "https://reddit.com/r/llm/1"},
+        {"position": 3, "domain": "tokenB.dev", "url": "https://tokenb.dev/count"},
+        {"position": 4, "domain": "forum.ai", "url": "https://forum.ai/t/tokens"},
+        {"position": 5, "domain": "medium.com", "url": "https://medium.com/llm-tokens"},
+    ]
+    weak_classes = [
+        {"position": 1, "domain": "tokenA.io", "category": "small_site_tool"},
+        {"position": 2, "domain": "reddit.com", "category": "forum"},
+        {"position": 3, "domain": "tokenB.dev", "category": "small_site_tool"},
+        {"position": 4, "domain": "forum.ai", "category": "forum"},
+        {"position": 5, "domain": "medium.com", "category": "article"},
+    ]
+    strong_classes = [
+        {"position": 1, "domain": "github.com", "category": "small_site_tool"},
+        {"position": 2, "domain": "investopedia.com", "category": "article"},
+        {"position": 3, "domain": "irs.gov", "category": "official_page"},
+        {"position": 4, "domain": "nytimes.com", "category": "article"},
+        {"position": 5, "domain": "wise.com", "category": "big_site_tool"},
+    ]
+
+    opportunities = [
+        # 1) Full GKP exact BUILD + merged duplicate variant -> high confidence
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "json diff checker",
+            "industry": "dev_ai",
+            "normalized_interest": 40.0,
+            "cross_industry_interest": 40.0,
+            "avg_interest": 40.0,
+            "peak_interest": 65.0,
+            "trend_slope": "growing",
+            "trend_slope_value": 0.22,
+            "demand_status": "measured",
+            "organic_results": [
+                {"position": i, "domain": f"tool{i}.io", "url": f"https://tool{i}.io/json-diff"}
+                for i in range(1, 6)
+            ],
+            "audit": {
+                "has_clear_tool_intent": True,
+                "is_navigational": False,
+                "google_widget_blocks_clicks": False,
+                "answered_by_one_line_fact": False,
+                "result_classifications": weak_classes,
+                "weakness_reasons": ["2 forums and weak niche tools"],
+                "execution_type": "Client-Side JS",
+            },
+        },
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "json diff checkers",
+            "industry": "dev_ai",
+            "normalized_interest": 35.0,
+            "cross_industry_interest": 35.0,
+            "avg_interest": 35.0,
+            "peak_interest": 50.0,
+            "trend_slope": "growing",
+            "trend_slope_value": 0.20,
+            "demand_status": "measured",
+            "organic_results": [
+                {"position": i, "domain": f"tool{i}.io", "url": f"https://tool{i}.io/json-diff"}
+                for i in range(1, 6)
+            ],
+            "audit": {
+                "has_clear_tool_intent": True,
+                "is_navigational": False,
+                "google_widget_blocks_clicks": False,
+                "answered_by_one_line_fact": False,
+                "result_classifications": weak_classes,
+                "weakness_reasons": ["2 forums and weak niche tools"],
+                "execution_type": "Client-Side JS",
+            },
+        },
+        # 2) Trends CSV only -> CANDIDATE, medium confidence, demand_source == trends_csv
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "cron expression tester",
+            "industry": "dev_ai",
+            "normalized_interest": 45.0,
+            "cross_industry_interest": 45.0,
+            "avg_interest": 45.0,
+            "peak_interest": 70.0,
+            "trend_slope": "stable",
+            "trend_slope_value": 0.02,
+            "demand_status": "measured",
+            "demand_source": "trends_csv",
+            "organic_results": [
+                {"position": i, "domain": f"cron{i}.dev", "url": f"https://cron{i}.dev/"}
+                for i in range(1, 6)
+            ],
+            "audit": {
+                "has_clear_tool_intent": True,
+                "is_navigational": False,
+                "google_widget_blocks_clicks": False,
+                "answered_by_one_line_fact": False,
+                "result_classifications": weak_classes,
+                "weakness_reasons": ["Forums outranking weak tools"],
+                "execution_type": "Client-Side JS",
+            },
+        },
+        # 3) Near-zero / unreliable demand -> UNKNOWN_DEMAND, low confidence
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "micro benchmark unreliable tool",
+            "industry": "dev_ai",
+            "normalized_interest": None,
+            "cross_industry_interest": None,
+            "avg_interest": None,
+            "peak_interest": 0.0,
+            "trend_slope": "unknown",
+            "demand_status": "unknown",
+            "organic_results": [
+                {"position": i, "domain": f"tiny{i}.dev", "url": f"https://tiny{i}.dev/"}
+                for i in range(1, 6)
+            ],
+            "audit": {
+                "has_clear_tool_intent": True,
+                "is_navigational": False,
+                "google_widget_blocks_clicks": False,
+                "answered_by_one_line_fact": False,
+                "result_classifications": weak_classes,
+                "weakness_reasons": ["Weak SERP"],
+                "execution_type": "Client-Side JS",
+            },
+        },
+        # 4) Pair sharing 4/5 URLs with opposite verdicts -> both flagged needs_review, low confidence
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "llm token check",
+            "industry": "dev_ai",
+            "normalized_interest": 30.0,
+            "cross_industry_interest": 30.0,
+            "avg_interest": 30.0,
+            "peak_interest": 40.0,
+            "trend_slope": "stable",
+            "demand_status": "measured",
+            "organic_results": shared_top5,
+            "audit": {
+                "has_clear_tool_intent": True,
+                "is_navigational": False,
+                "google_widget_blocks_clicks": False,
+                "answered_by_one_line_fact": False,
+                "result_classifications": weak_classes,
+                "weakness_reasons": ["Weak SERP"],
+                "execution_type": "Client-Side JS",
+            },
+        },
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "llm token counter",
+            "industry": "dev_ai",
+            "normalized_interest": 30.0,
+            "cross_industry_interest": 30.0,
+            "avg_interest": 30.0,
+            "peak_interest": 40.0,
+            "trend_slope": "stable",
+            "demand_status": "measured",
+            "organic_results": shared_top5,
+            "audit": {
+                "has_clear_tool_intent": False,
+                "is_navigational": False,
+                "google_widget_blocks_clicks": False,
+                "answered_by_one_line_fact": False,
+                "result_classifications": strong_classes,
+                "weakness_reasons": ["Unclear intent"],
+                "execution_type": "Client-Side JS",
+            },
+        },
+        # 5) cargo planner (EMD), wise price calculator (domain concentration), rent vs buy calculator nyt (domain conc + authority floor)
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "cargo planner",
+            "industry": "ecommerce_shipping",
+            "normalized_interest": 50.0,
+            "cross_industry_interest": 50.0,
+            "avg_interest": 50.0,
+            "peak_interest": 80.0,
+            "trend_slope": "stable",
+            "demand_status": "measured",
+            "organic_results": [
+                {"position": 1, "domain": "cargoplanner.com", "url": "https://cargoplanner.com/"},
+                {"position": 2, "domain": "reddit.com", "url": "https://reddit.com/r/logistics"},
+                {"position": 3, "domain": "quora.com", "url": "https://quora.com/cargo"},
+                {"position": 4, "domain": "blog.dev", "url": "https://blog.dev/cargo"},
+                {"position": 5, "domain": "tools.io", "url": "https://tools.io/load"},
+            ],
+            "audit": {
+                "has_clear_tool_intent": True,
+                "is_navigational": False,
+                "google_widget_blocks_clicks": False,
+                "answered_by_one_line_fact": False,
+                "result_classifications": weak_classes,
+                "weakness_reasons": ["Weak SERP"],
+                "execution_type": "Client-Side JS",
+            },
+        },
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "wise price calculator",
+            "industry": "fintech_freelance",
+            "normalized_interest": 50.0,
+            "cross_industry_interest": 50.0,
+            "avg_interest": 50.0,
+            "peak_interest": 80.0,
+            "trend_slope": "stable",
+            "demand_status": "measured",
+            "organic_results": [
+                {"position": 1, "domain": "wise.com", "url": "https://wise.com/us/pricing"},
+                {"position": 2, "domain": "wise.com", "url": "https://wise.com/gb/pricing"},
+                {"position": 3, "domain": "wise.com", "url": "https://wise.com/help/fees"},
+                {"position": 4, "domain": "nerdwallet.com", "url": "https://nerdwallet.com/wise"},
+                {"position": 5, "domain": "finder.com", "url": "https://finder.com/wise"},
+            ],
+            "audit": {
+                "has_clear_tool_intent": True,
+                "is_navigational": False,
+                "google_widget_blocks_clicks": False,
+                "answered_by_one_line_fact": False,
+                "result_classifications": weak_classes,
+                "weakness_reasons": ["Weak SERP"],
+                "execution_type": "Client-Side JS",
+            },
+        },
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": "rent vs buy calculator nyt",
+            "industry": "realestate_finance",
+            "normalized_interest": 60.0,
+            "cross_industry_interest": 60.0,
+            "avg_interest": 60.0,
+            "peak_interest": 85.0,
+            "trend_slope": "stable",
+            "demand_status": "measured",
+            "organic_results": [
+                {"position": 1, "domain": "nytimes.com", "url": "https://nytimes.com/interactive/rent-buy"},
+                {"position": 2, "domain": "nytimes.com", "url": "https://nytimes.com/guides/renting"},
+                {"position": 3, "domain": "nytimes.com", "url": "https://nytimes.com/mortgage"},
+                {"position": 4, "domain": "nerdwallet.com", "url": "https://nerdwallet.com/rent-buy"},
+                {"position": 5, "domain": "realtor.com", "url": "https://realtor.com/calc"},
+            ],
+            "audit": {
+                "has_clear_tool_intent": True,
+                "is_navigational": False,
+                "google_widget_blocks_clicks": False,
+                "answered_by_one_line_fact": False,
+                "result_classifications": weak_classes,
+                "weakness_reasons": ["Weak SERP"],
+                "execution_type": "Client-Side JS",
+            },
+        },
+    ]
+
+    in_path = tmp_path / "audited.json"
+    csv_path = tmp_path / "winning_tools.csv"
+    md_path = tmp_path / "blueprint.md"
+    in_path.write_text(
+        json.dumps({"schema_version": config.DATA_SCHEMA_VERSION, "opportunities": opportunities}),
+        encoding="utf-8",
+    )
+
+    gkp_data = {
+        "json diff checker": {"monthly_searches": 2400, "monthly_searches_is_range": False, "cpc": 2.5},
+        "json diff checkers": {"monthly_searches": 2400, "monthly_searches_is_range": False, "cpc": 2.5},
+        "llm token check": {"monthly_searches": 1200, "monthly_searches_is_range": False, "cpc": 3.0},
+        "llm token counter": {"monthly_searches": 1200, "monthly_searches_is_range": False, "cpc": 3.0},
+    }
+
+    fake_bp = SiteBlueprint(
+        executive_summary="Start with json diff checker.",
+        top_recommended_hub="Dev Tools",
+        recommended_build_order=["json diff checker"],
+        clusters=[],
+    )
+    with patch("pipeline.step4_cluster_export.generate_site_blueprint", return_value=(fake_bp, False)):
+        res = run_cluster_and_export(
+            input_path=in_path,
+            csv_output_path=csv_path,
+            blueprint_output_path=md_path,
+            gkp_data=gkp_data,
+        )
+
+    assert res["total_unknown_demand"] == 1
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+
+    expected_cols = {
+        "verdict",
+        "comp_points",
+        "demand_points",
+        "trend_points",
+        "value_points",
+        "composite_score",
+        "comp_source",
+        "demand_source",
+        "trend_source",
+        "value_source",
+        "confidence",
+        "reason",
+        "variants",
+    }
+    assert expected_cols.issubset(rows[0].keys())
+
+    by_kw = {r["keyword"]: r for r in rows}
+
+    # Check JSON diff merge + high confidence + exact breakdown sum
+    jrow = by_kw["json diff checker"]
+    assert "json diff checkers" not in by_kw
+    assert "json diff checkers" in jrow["variants"]
+    assert jrow["verdict"] == "BUILD"
+    assert jrow["confidence"] == "high"
+    assert jrow["comp_source"] == "gemini_serp_classification_and_domain_rules"
+    assert jrow["demand_source"] == "google_keyword_planner"
+    assert jrow["trend_source"] == "google_trends_52w"
+    assert jrow["value_source"] == "google_keyword_planner_cpc"
+    total_pts = (
+        float(jrow["comp_points"])
+        + float(jrow["demand_points"])
+        + float(jrow["trend_points"])
+        + float(jrow["value_points"])
+    )
+    assert total_pts == pytest.approx(float(jrow["composite_score"]), abs=0.02)
+    assert "\n" not in jrow["reason"] and jrow["reason"].startswith("BUILD:")
+
+    # Trends CSV candidate -> CANDIDATE, medium confidence, demand_source == trends_csv
+    crow = by_kw["cron expression tester"]
+    assert crow["verdict"] == "CANDIDATE"
+    assert crow["confidence"] == "medium"
+    assert crow["demand_source"] == "trends_csv"
+    assert crow["trend_source"] == "trends_csv_52w"
+    assert crow["value_source"] == "assumed"
+    assert float(crow["value_points"]) == 0.0
+
+    # Near-zero/unreliable demand -> UNKNOWN_DEMAND, never BUILD, low confidence
+    urow = by_kw["micro benchmark unreliable tool"]
+    assert urow["verdict"] == "UNKNOWN_DEMAND"
+    assert urow["confidence"] == "low"
+    assert urow["demand_source"] == "unknown"
+
+    # LLM token check vs counter -> opposite verdicts flagged for review on BOTH
+    assert by_kw["llm token check"]["verdict"] != by_kw["llm token counter"]["verdict"]
+    assert by_kw["llm token check"]["needs_review"] == "True"
+    assert by_kw["llm token counter"]["needs_review"] == "True"
+    assert by_kw["llm token check"]["confidence"] == "low"
+    assert by_kw["llm token counter"]["confidence"] == "low"
+    assert "REVIEW:" in by_kw["llm token check"]["reason"]
+
+    # Non-hardcoded brand/EMD handling for all three required queries
+    assert by_kw["cargo planner"]["needs_review"] == "True"
+    assert by_kw["wise price calculator"]["verdict"] == "SKIP"
+    assert by_kw["rent vs buy calculator nyt"]["verdict"] == "SKIP"
+
+
+
 
 
 
