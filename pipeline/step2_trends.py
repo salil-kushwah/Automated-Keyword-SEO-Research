@@ -416,6 +416,7 @@ def compute_industry_anchor_scales(
     delay_sec: float = config.TRENDS_DELAY_SEC,
     max_retries: int = config.TRENDS_MAX_RETRIES,
     backoff_base_sec: float = config.TRENDS_BACKOFF_BASE_SEC,
+    trusted_vs_anchor_out: dict[str, float] | None = None,
 ) -> tuple[dict[str, float | None], int, int, TrendsProvider | None, bool]:
     """Compute multiplier per industry scaling its benchmark against `global_anchor`.
 
@@ -434,6 +435,8 @@ def compute_industry_anchor_scales(
 
     unique_benchmarks = list(bench_to_industries.keys())
     if not unique_benchmarks:
+        if trusted_vs_anchor_out is not None:
+            trusted_vs_anchor_out[global_anchor] = 1.0
         return scales, 0, 0, trends_provider, False
 
     hits = 0
@@ -462,6 +465,8 @@ def compute_industry_anchor_scales(
                 if rem not in trusted_vs_anchor:
                     for ind in bench_to_industries[rem]:
                         scales[ind] = None
+            if trusted_vs_anchor_out is not None:
+                trusted_vs_anchor_out.update(trusted_vs_anchor)
             return scales, hits, calls, provider, hit_rate_limit
 
         hits += 1 if from_cache else 0
@@ -559,6 +564,8 @@ def compute_industry_anchor_scales(
             for ind in bench_to_industries[bench]:
                 scales[ind] = None
 
+    if trusted_vs_anchor_out is not None:
+        trusted_vs_anchor_out.update(trusted_vs_anchor)
     return scales, hits, calls, provider, hit_rate_limit
 
 
@@ -569,6 +576,121 @@ def _apply_anchor_scale(
     if normalized_interest is None or scale is None:
         return None
     return round(normalized_interest * scale, 2)
+
+
+def _resolve_via_bridge(
+    kw: str,
+    *,
+    cache: DiskCache,
+    provider: TrendsProvider | None,
+    trendreq_factory: Callable[[], TrendReq] | None,
+    delay_sec: float,
+    max_retries: int,
+    backoff_base_sec: float,
+    benchmark_keyword: str,
+    anchor_scale: float | None,
+    global_anchor: str,
+    min_reliable_avg: float,
+    trusted_vs_anchor: dict[str, float],
+    failed_bridges: set[str],
+    bridge_terms: list[str],
+) -> tuple[
+    dict[str, Any] | None,
+    float | None,
+    float | None,
+    str | None,
+    float | None,
+    int,
+    int,
+    TrendsProvider | None,
+]:
+    """Retry `kw` against reliable bridge terms calibrated to `global_anchor`."""
+    hits = 0
+    calls = 0
+    active_provider = provider
+    candidates = [
+        b
+        for b in dict.fromkeys([global_anchor, *trusted_vs_anchor.keys(), *bridge_terms])
+        if b and b != kw and b != benchmark_keyword
+    ]
+
+    for bridge in candidates:
+        if bridge in failed_bridges:
+            continue
+        scale_b = trusted_vs_anchor.get(bridge)
+        if scale_b is None:
+            if bridge == global_anchor:
+                scale_b = 1.0
+                trusted_vs_anchor[bridge] = 1.0
+            else:
+                ratio, _, _, cal_cached, active_provider = _measure_pair_ratio(
+                    bridge,
+                    global_anchor,
+                    cache=cache,
+                    min_reliable_avg=min_reliable_avg,
+                    provider=active_provider,
+                    trendreq_factory=trendreq_factory,
+                    delay_sec=delay_sec,
+                    max_retries=max_retries,
+                    backoff_base_sec=backoff_base_sec,
+                )
+                hits += 1 if cal_cached else 0
+                calls += 0 if cal_cached else 1
+                if ratio is None:
+                    failed_bridges.add(bridge)
+                    continue
+                trusted_vs_anchor[bridge] = ratio
+                scale_b = ratio
+
+        b_series, b_cached, active_provider, b_empty, b_complete = fetch_trends_batch(
+            batch_keywords=[kw],
+            cache=cache,
+            trends_provider=active_provider,
+            trendreq_factory=trendreq_factory,
+            delay_sec=delay_sec,
+            max_retries=max_retries,
+            backoff_base_sec=backoff_base_sec,
+            benchmark_keyword=bridge,
+        )
+        hits += 1 if b_cached else 0
+        calls += 0 if b_cached else 1
+        if b_empty:
+            continue
+
+        b_cand_metrics = analyze_interest_series(
+            b_series.get(kw, []), complete_weeks_only=b_complete
+        )
+        b_ref_metrics = analyze_interest_series(
+            b_series.get(bridge, []), complete_weeks_only=b_complete
+        )
+        b_cand_avg = b_cand_metrics["avg_interest"]
+        b_ref_avg = b_ref_metrics["avg_interest"]
+        if (
+            b_cand_avg is None
+            or b_cand_avg <= 0
+            or b_ref_avg is None
+            or b_ref_avg < min_reliable_avg
+        ):
+            continue
+
+        cross_val = round((b_cand_avg / b_ref_avg) * 50.0 * scale_b, 2)
+        norm_val = (
+            round(cross_val / anchor_scale, 2)
+            if (anchor_scale is not None and anchor_scale > 0)
+            else cross_val
+        )
+        return (
+            b_cand_metrics,
+            norm_val,
+            cross_val,
+            bridge,
+            b_ref_avg,
+            hits,
+            calls,
+            active_provider,
+        )
+
+    return None, None, None, None, None, hits, calls, active_provider
 
 
 def _evaluate_batches(
@@ -584,14 +706,24 @@ def _evaluate_batches(
     masked_sibling_peak: float,
     benchmark_keyword: str,
     anchor_scale: float | None,
+    min_reliable_benchmark_avg: float = config.TRENDS_MIN_RELIABLE_BENCHMARK_AVG,
+    global_anchor: str = config.TRENDS_GLOBAL_ANCHOR,
+    bridge_terms: list[str] | None = None,
+    trusted_vs_anchor: dict[str, float] | None = None,
+    failed_bridges: set[str] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], int, int, int, TrendsProvider | None, bool]:
-    """Evaluate benchmarked batches, re-querying zero-benchmark anomalies."""
+    """Evaluate benchmarked batches, retrying unreliable benchmarks solo then via bridge terms."""
     evaluated_map: dict[str, dict[str, Any]] = {}
     masked_items: list[dict[str, Any]] = []
     completed = 0
     cache_hits = 0
     network_calls = 0
     active_provider = provider
+    active_trusted = trusted_vs_anchor if trusted_vs_anchor is not None else {global_anchor: 1.0}
+    active_failed = failed_bridges if failed_bridges is not None else set()
+    active_bridges = list(
+        bridge_terms if bridge_terms is not None else config.TRENDS_ANCHOR_BRIDGE_TERMS
+    )
 
     for batch in batches:
         batch_kws = [item["keyword"] for item in batch]
@@ -658,60 +790,135 @@ def _evaluate_batches(
             )
             cand_avg = metrics["avg_interest"]
             eff_bench_avg = benchmark_avg
+            used_bridge: str | None = None
+            resolved_via_bridge = False
+            norm_interest: float | None
+            cross_interest: float | None
 
-            if cand_avg is not None and cand_avg > 0 and (eff_bench_avg is None or eff_bench_avg == 0.0):
-                # Re-query candidate alone alongside the benchmark (Item 5).
-                try:
-                    pair_series, p_cached, active_provider, p_empty, p_complete = fetch_trends_batch(
-                        batch_keywords=[kw],
-                        cache=cache,
-                        trends_provider=active_provider,
-                        trendreq_factory=trendreq_factory,
-                        delay_sec=delay_sec,
-                        max_retries=max_retries,
-                        backoff_base_sec=backoff_base_sec,
-                        benchmark_keyword=benchmark_keyword,
-                    )
-                    cache_hits += 1 if p_cached else 0
-                    network_calls += 0 if p_cached else 1
-                except TrendsRateLimitError:
-                    return (
-                        evaluated_map,
-                        masked_items,
-                        completed,
-                        cache_hits,
-                        network_calls,
-                        active_provider,
-                        True,
-                    )
+            if (
+                cand_avg is not None
+                and cand_avg > 0
+                and (eff_bench_avg is None or eff_bench_avg < min_reliable_benchmark_avg)
+            ):
+                # 1) Retry keyword alone with the benchmark (when batch had >1 candidate).
+                if len(batch) > 1:
+                    try:
+                        pair_series, p_cached, active_provider, p_empty, p_complete = fetch_trends_batch(
+                            batch_keywords=[kw],
+                            cache=cache,
+                            trends_provider=active_provider,
+                            trendreq_factory=trendreq_factory,
+                            delay_sec=delay_sec,
+                            max_retries=max_retries,
+                            backoff_base_sec=backoff_base_sec,
+                            benchmark_keyword=benchmark_keyword,
+                        )
+                        cache_hits += 1 if p_cached else 0
+                        network_calls += 0 if p_cached else 1
+                    except TrendsRateLimitError:
+                        return (
+                            evaluated_map,
+                            masked_items,
+                            completed,
+                            cache_hits,
+                            network_calls,
+                            active_provider,
+                            True,
+                        )
 
-                if p_empty:
-                    metrics = {
-                        "avg_interest": None,
-                        "peak_interest": 0.0,
-                        "trend_slope_value": 0.0,
-                        "trend_slope": "unknown",
-                        "demand_status": "unknown",
-                    }
-                    cand_avg = None
-                    eff_bench_avg = None
-                else:
-                    metrics = analyze_interest_series(
-                        pair_series.get(kw, []), complete_weeks_only=p_complete
-                    )
-                    cand_avg = metrics["avg_interest"]
-                    eff_bench_avg = analyze_interest_series(
-                        pair_series.get(benchmark_keyword, []), complete_weeks_only=p_complete
-                    )["avg_interest"]
+                    if p_empty:
+                        cand_avg = None
+                        eff_bench_avg = None
+                    else:
+                        metrics = analyze_interest_series(
+                            pair_series.get(kw, []), complete_weeks_only=p_complete
+                        )
+                        cand_avg = metrics["avg_interest"]
+                        eff_bench_avg = analyze_interest_series(
+                            pair_series.get(benchmark_keyword, []), complete_weeks_only=p_complete
+                        )["avg_interest"]
 
-            if cand_avg == 0.0:
-                norm_interest: float | None = 0.0
-            else:
-                norm_interest = compute_normalized_interest(cand_avg, eff_bench_avg)
-                if norm_interest is None:
+                # 2) If benchmark is still below reliable minimum, try a bridge term.
+                if eff_bench_avg is None or eff_bench_avg < min_reliable_benchmark_avg:
+                    if cand_avg == 0.0 and eff_bench_avg is not None and eff_bench_avg >= min_reliable_benchmark_avg:
+                        pass
+                    else:
+                        try:
+                            (
+                                b_metrics,
+                                b_norm,
+                                b_cross,
+                                b_name,
+                                b_ref_avg,
+                                b_hits,
+                                b_calls,
+                                active_provider,
+                            ) = _resolve_via_bridge(
+                                kw,
+                                cache=cache,
+                                provider=active_provider,
+                                trendreq_factory=trendreq_factory,
+                                delay_sec=delay_sec,
+                                max_retries=max_retries,
+                                backoff_base_sec=backoff_base_sec,
+                                benchmark_keyword=benchmark_keyword,
+                                anchor_scale=anchor_scale,
+                                global_anchor=global_anchor,
+                                min_reliable_avg=min_reliable_benchmark_avg,
+                                trusted_vs_anchor=active_trusted,
+                                failed_bridges=active_failed,
+                                bridge_terms=active_bridges,
+                            )
+                            cache_hits += b_hits
+                            network_calls += b_calls
+                        except TrendsRateLimitError:
+                            return (
+                                evaluated_map,
+                                masked_items,
+                                completed,
+                                cache_hits,
+                                network_calls,
+                                active_provider,
+                                True,
+                            )
+
+                        if b_metrics is not None:
+                            metrics = b_metrics
+                            cand_avg = metrics["avg_interest"]
+                            eff_bench_avg = b_ref_avg
+                            norm_interest = b_norm
+                            cross_interest = b_cross
+                            used_bridge = b_name
+                            resolved_via_bridge = True
+                        else:
+                            metrics = {
+                                "avg_interest": None,
+                                "peak_interest": 0.0,
+                                "trend_slope_value": 0.0,
+                                "trend_slope": "unknown",
+                                "demand_status": "unknown",
+                            }
+                            cand_avg = None
+                            norm_interest = None
+                            cross_interest = None
+
+            if not resolved_via_bridge:
+                if cand_avg is None or metrics.get("demand_status") == "unknown":
+                    norm_interest = None
+                    cross_interest = None
+                elif cand_avg == 0.0:
+                    norm_interest = 0.0
+                    cross_interest = _apply_anchor_scale(norm_interest, anchor_scale)
+                elif eff_bench_avg is None or eff_bench_avg < min_reliable_benchmark_avg:
+                    norm_interest = None
+                    cross_interest = None
                     metrics["demand_status"] = "unknown"
+                else:
+                    norm_interest = compute_normalized_interest(cand_avg, eff_bench_avg)
+                    if norm_interest is None:
+                        metrics["demand_status"] = "unknown"
+                    cross_interest = _apply_anchor_scale(norm_interest, anchor_scale)
 
-            cross_interest = _apply_anchor_scale(norm_interest, anchor_scale)
             max_candidate_peak = max(max_candidate_peak, metrics["peak_interest"])
             record = {
                 "keyword": kw,
@@ -725,6 +932,8 @@ def _evaluate_batches(
                 "benchmark_keyword": benchmark_keyword,
                 "benchmark_avg_interest": eff_bench_avg,
             }
+            if used_bridge is not None:
+                record["demand_bridge_keyword"] = used_bridge
             evaluated_map[kw] = record
             batch_records.append((item, record))
 
@@ -818,6 +1027,8 @@ def run_trends_filter(
     masked_sibling_peak: float = config.TRENDS_MASKED_SIBLING_PEAK,
     benchmark_keyword: str | None = None,
     global_anchor: str = config.TRENDS_GLOBAL_ANCHOR,
+    min_reliable_benchmark_avg: float = config.TRENDS_MIN_RELIABLE_BENCHMARK_AVG,
+    bridge_terms: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run Stage 2 per-industry & anchor-scaled Google Trends filtering."""
     in_file = Path(input_path or config.RAW_KEYWORDS_PATH)
@@ -828,15 +1039,19 @@ def run_trends_filter(
     grouped = group_keywords_by_industry(raw_keywords)
 
     provider = trends_provider
+    trusted_vs_anchor: dict[str, float] = {global_anchor: 1.0}
+    failed_bridges: set[str] = set()
     anchor_scales, a_hits, a_calls, provider, hit_rate_limit = compute_industry_anchor_scales(
         list(grouped.keys()),
         cache=cache,
         global_anchor=global_anchor,
+        bridge_terms=bridge_terms,
         trends_provider=provider,
         trendreq_factory=trendreq_factory,
         delay_sec=delay_sec,
         max_retries=max_retries,
         backoff_base_sec=backoff_base_sec,
+        trusted_vs_anchor_out=trusted_vs_anchor,
     )
 
     all_evaluated: dict[str, dict[str, Any]] = {}
@@ -879,6 +1094,11 @@ def run_trends_filter(
             masked_sibling_peak=masked_sibling_peak,
             benchmark_keyword=active_benchmark,
             anchor_scale=scale,
+            min_reliable_benchmark_avg=min_reliable_benchmark_avg,
+            global_anchor=global_anchor,
+            bridge_terms=bridge_terms,
+            trusted_vs_anchor=trusted_vs_anchor,
+            failed_bridges=failed_bridges,
         )
         all_evaluated.update(evaluated_map)
         completed_batches += ind_completed
@@ -918,6 +1138,11 @@ def run_trends_filter(
                     masked_sibling_peak=masked_sibling_peak,
                     benchmark_keyword=active_benchmark,
                     anchor_scale=scale,
+                    min_reliable_benchmark_avg=min_reliable_benchmark_avg,
+                    global_anchor=global_anchor,
+                    bridge_terms=bridge_terms,
+                    trusted_vs_anchor=trusted_vs_anchor,
+                    failed_bridges=failed_bridges,
                 )
                 completed_batches += r_completed
                 cache_hits += r_hits

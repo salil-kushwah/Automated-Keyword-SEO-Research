@@ -216,6 +216,7 @@ TRENDS_BATCH_SIZE = 4
 DEFAULT_TRENDS_BENCHMARK = "regex tester"
 TRENDS_GLOBAL_ANCHOR = "regex tester"
 TRENDS_MIN_RELIABLE_ANCHOR_AVG = 10.0
+TRENDS_MIN_RELIABLE_BENCHMARK_AVG = 10.0
 TRENDS_ANCHOR_BRIDGE_TERMS: list[str] = [
     "paypal fee calculator",
     "json formatter",

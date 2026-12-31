@@ -1691,12 +1691,18 @@ def test_zero_benchmark_requery_unknown_and_anchor_scaling(
                     {"mega popular calc": [50.0] * 105, "stripe fee calculator": [10.0] * 105},
                     False,
                 )
-            # 4) Pair re-query for "truly unknown pair": benchmark still 0 -> must become None ("unknown").
+            # 4) Pair re-query for "truly unknown pair": benchmark still 0, and bridge attempts also fail -> must become None ("unknown").
             if kw_set == {"truly unknown pair", "stripe fee calculator"}:
                 return (
                     {"truly unknown pair": [40.0] * 105, "stripe fee calculator": [0.0] * 105},
                     False,
                 )
+            if "truly unknown pair" in kw_set and len(kw_set) == 2:
+                other = (kw_set - {"truly unknown pair"}).pop()
+                return ({"truly unknown pair": [40.0] * 105, other: [0.0] * 105}, False)
+            if "regex tester" in kw_set and len(kw_set) == 2:
+                other = (kw_set - {"regex tester"}).pop()
+                return ({other: [0.0] * 105, "regex tester": [50.0] * 105}, False)
             raise AssertionError(f"Unexpected Trends query: {keywords}")
 
     res = run_trends_filter(
@@ -1714,7 +1720,123 @@ def test_zero_benchmark_requery_unknown_and_anchor_scaling(
     assert by_kw["truly unknown pair"]["normalized_interest"] is None
     assert by_kw["truly unknown pair"]["demand_status"] == "unknown"
     assert "orphaned query" not in by_kw
-    assert len(calls) == 4
+    assert sum(1 for c in calls if "orphaned query" in c) == 1
+    assert ["truly unknown pair", "regex tester"] in calls
+
+
+def test_step2_tiny_benchmark_retries_solo_then_bridge_then_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 1: Tiny benchmark (<10.0) like 0.06 triggers solo retry, then bridge term, else UNKNOWN_DEMAND."""
+    monkeypatch.setattr(
+        config,
+        "INDUSTRY_CONFIGS",
+        {
+            "fintech_freelance": {"benchmark": "stripe fee calculator", "rpm_tier": "High", "seeds": ["fee"]},
+        },
+    )
+    raw_path = tmp_path / "1_raw.json"
+    out_path = tmp_path / "2_trends.json"
+    raw_path.write_text(
+        json.dumps(
+            {
+                "keywords": [
+                    {"keyword": "solo recovers calc", "industry": "fintech_freelance"},
+                    {"keyword": "bridge recovers calc", "industry": "fintech_freelance"},
+                    {"keyword": "unmeasurable calc", "industry": "fintech_freelance"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _TinyBenchmarkProvider:
+        def fetch_interest_over_time(self, keywords, timeframe, geo):
+            s = set(keywords)
+            # Anchor scaling: stripe vs regex -> 1.5x (0.5 vs 60 is <10, so bridge via paypal fee calculator)
+            if s == {"stripe fee calculator", "regex tester"}:
+                return ({"stripe fee calculator": [0.5] * 105, "regex tester": [60.0] * 105}, False)
+            if s == {"paypal fee calculator", "regex tester"}:
+                return ({"paypal fee calculator": [20.0] * 105, "regex tester": [40.0] * 105}, False)
+            if s == {"stripe fee calculator", "paypal fee calculator"}:
+                return ({"stripe fee calculator": [10.0] * 105, "paypal fee calculator": [20.0] * 105}, False)
+            # Initial batch: benchmark is 0.06 (not 0!), which must NOT be accepted!
+            if {"solo recovers calc", "bridge recovers calc", "unmeasurable calc"} <= s:
+                return (
+                    {
+                        "solo recovers calc": [30.0] * 105,
+                        "bridge recovers calc": [24.0] * 105,
+                        "unmeasurable calc": [12.0] * 105,
+                        "stripe fee calculator": [0.06] * 105,
+                    },
+                    False,
+                )
+            # Solo retry 1: benchmark recovers >= 10 -> 15 vs 30 => norm=100, cross=100 * 0.25 = 25.0
+            if s == {"solo recovers calc", "stripe fee calculator"}:
+                return (
+                    {"solo recovers calc": [30.0] * 105, "stripe fee calculator": [15.0] * 105},
+                    False,
+                )
+            # Solo retry 2: benchmark stays tiny (0.06 < 10) -> must fall through to bridge!
+            if s == {"bridge recovers calc", "stripe fee calculator"}:
+                return (
+                    {"bridge recovers calc": [40.0] * 105, "stripe fee calculator": [0.06] * 105},
+                    False,
+                )
+            # Bridge check against regex tester: regex avg is 0.06 (<10), so fall through to paypal fee calculator
+            if s == {"bridge recovers calc", "regex tester"}:
+                return (
+                    {"bridge recovers calc": [50.0] * 105, "regex tester": [0.06] * 105},
+                    False,
+                )
+            if s == {"bridge recovers calc", "paypal fee calculator"}:
+                return (
+                    {"bridge recovers calc": [12.0] * 105, "paypal fee calculator": [24.0] * 105},
+                    False,
+                )
+            # Solo + bridges for unmeasurable calc all fail (<10) -> UNKNOWN_DEMAND
+            if "unmeasurable calc" in s and len(s) == 2:
+                other = (s - {"unmeasurable calc"}).pop()
+                return ({"unmeasurable calc": [10.0] * 105, other: [0.06] * 105}, False)
+            raise AssertionError(f"Unexpected Trends query: {keywords}")
+
+    res = run_trends_filter(
+        input_path=raw_path,
+        output_path=out_path,
+        cache_dir=tmp_path / "cache",
+        industry="fintech_freelance",
+        trends_provider=_TinyBenchmarkProvider(),
+        bridge_terms=["paypal fee calculator"],
+        delay_sec=0.0,
+    )
+    by_kw = {c["keyword"]: c for c in res["candidates"]}
+    # Anchor scale for stripe = (10/20) * (20/40) = 0.25
+    assert by_kw["solo recovers calc"]["normalized_interest"] == pytest.approx(100.0)
+    assert by_kw["solo recovers calc"]["cross_industry_interest"] == pytest.approx(25.0)
+    assert by_kw["solo recovers calc"]["demand_status"] == "measured"
+
+    # Bridge: (12/24)*50 * paypal_scale(0.5) = 12.5 cross_industry; / 0.25 = 50.0 normalized
+    assert by_kw["bridge recovers calc"]["cross_industry_interest"] == pytest.approx(12.5)
+    assert by_kw["bridge recovers calc"]["normalized_interest"] == pytest.approx(50.0)
+    assert by_kw["bridge recovers calc"]["demand_bridge_keyword"] == "paypal fee calculator"
+    assert by_kw["bridge recovers calc"]["demand_status"] == "measured"
+
+    # Unmeasurable calc: must never fabricate fake demand; flows to Step 4 as UNKNOWN_DEMAND
+    assert by_kw["unmeasurable calc"]["normalized_interest"] is None
+    assert by_kw["unmeasurable calc"]["cross_industry_interest"] is None
+    assert by_kw["unmeasurable calc"]["demand_status"] == "unknown"
+
+    # Verify Step 4 turns unmeasurable calc into UNKNOWN_DEMAND
+    df = rank_opportunities_dataframe(
+        [
+            {
+                **by_kw["unmeasurable calc"],
+                "audit": _make_v3_audit("unmeasurable calc", verdict="BUILD").model_dump(),
+            }
+        ]
+    )
+    assert df.loc[0, "verdict"] == "UNKNOWN_DEMAND"
 
 
 def test_52w_trend_threshold_empty_trends_not_cached_and_custom_provider(
