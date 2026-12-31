@@ -265,8 +265,7 @@ CATEGORY_WEAKNESS_WEIGHTS: dict[str, float] = {
     "big_site_tool": 1.0,
 }
 
-# Major incumbent calculator, utility, dev-doc, and corporate tool domains.
-# Any dedicated tool on these domains is scored as `big_site_tool` (1.0), not `small_site_tool` (5.0).
+# Major incumbent calculator, utility, dev-doc, and corporate authority domains.
 BIG_TOOL_DOMAINS: set[str] = {
     "omnicalculator.com",
     "calculatorsoup.com",
@@ -287,6 +286,12 @@ BIG_TOOL_DOMAINS: set[str] = {
     "mozilla.org",
     "geeksforgeeks.org",
     "learn.microsoft.com",
+    "microsoft.com",
+    "apple.com",
+    "openai.com",
+    "anthropic.com",
+    "github.com",
+    "wikipedia.org",
     "developers.google.com",
     "google.com",
     "regex101.com",
@@ -315,6 +320,10 @@ BIG_TOOL_DOMAINS: set[str] = {
     "smartasset.com",
     "zillow.com",
     "nytimes.com",
+    "forbes.com",
+    "wsj.com",
+    "bloomberg.com",
+    "cnbc.com",
     "investopedia.com",
     "irs.gov",
     "hrblock.com",
@@ -331,17 +340,100 @@ BIG_TOOL_DOMAINS: set[str] = {
     "lowes.com",
     "webaim.org",
     "w3.org",
+    "oracle.com",
+    "salesforce.com",
+}
+
+AUTHORITY_TLD_SUFFIXES: tuple[str, ...] = (
+    ".gov",
+    ".mil",
+    ".edu",
+    ".gov.uk",
+    ".ac.uk",
+)
+
+MAJOR_PLATFORM_DOMAINS: set[str] = {
+    "reddit.com",
+    "quora.com",
+    "stackoverflow.com",
+    "stackexchange.com",
+    "superuser.com",
+    "serverfault.com",
+    "askubuntu.com",
+    "medium.com",
+    "youtube.com",
+    "linkedin.com",
+    "facebook.com",
+    "x.com",
+    "twitter.com",
+    "tiktok.com",
+    "pinterest.com",
+    "capterra.com",
+    "g2.com",
+}
+
+CATEGORY_WEAKNESS_WEIGHTS_BY_TIER: dict[str, dict[str, float]] = {
+    "indie": CATEGORY_WEAKNESS_WEIGHTS,
+    "major_platform": {
+        "forum": 6.5,
+        "article": 5.0,
+        "other": 4.5,
+        "app_store": 5.0,
+        "small_site_tool": 3.5,
+        "official_page": 2.0,
+        "big_site_tool": 1.0,
+    },
+    "authority": {
+        "forum": 5.0,
+        "article": 2.5,
+        "other": 2.5,
+        "app_store": 4.0,
+        "small_site_tool": 1.0,
+        "official_page": 1.5,
+        "big_site_tool": 1.0,
+    },
 }
 
 
-def is_big_tool_domain(domain: str) -> bool:
-    """Return True if `domain` (or a subdomain) belongs to `BIG_TOOL_DOMAINS`."""
+def _clean_domain(domain: str) -> str:
     clean = domain.strip().lower().split(":")[0]
-    if clean.startswith("www."):
-        clean = clean[4:]
+    return clean[4:] if clean.startswith("www.") else clean
+
+
+def _matches_domain_set(clean_domain: str, domain_set: set[str]) -> bool:
+    if not clean_domain:
+        return False
+    return any(clean_domain == d or clean_domain.endswith(f".{d}") for d in domain_set)
+
+
+def is_big_tool_domain(domain: str) -> bool:
+    """Return True if `domain` belongs to `BIG_TOOL_DOMAINS` or an authority gov/edu TLD."""
+    clean = _clean_domain(domain)
     if not clean:
         return False
-    return any(clean == d or clean.endswith(f".{d}") for d in BIG_TOOL_DOMAINS)
+    if any(clean.endswith(suffix) for suffix in AUTHORITY_TLD_SUFFIXES):
+        return True
+    return _matches_domain_set(clean, BIG_TOOL_DOMAINS)
+
+
+def get_domain_strength_tier(domain: str) -> str:
+    """Classify domain strength into `'authority'`, `'major_platform'`, or `'indie'`."""
+    clean = _clean_domain(domain)
+    if not clean:
+        return "indie"
+    if is_big_tool_domain(clean):
+        return "authority"
+    if _matches_domain_set(clean, MAJOR_PLATFORM_DOMAINS):
+        return "major_platform"
+    return "indie"
+
+
+def get_category_weakness_score(category: str, domain: str = "") -> float:
+    """Return competition weakness score adjusted for both result category and domain strength."""
+    tier = get_domain_strength_tier(domain)
+    tier_weights = CATEGORY_WEAKNESS_WEIGHTS_BY_TIER.get(tier, CATEGORY_WEAKNESS_WEIGHTS)
+    default_score = CATEGORY_WEAKNESS_WEIGHTS.get(category, 5.0)
+    return float(tier_weights.get(category, default_score))
 
 # Stage 3b: Competitor sitemap miner
 MAX_SITEMAP_DOMAINS = 25

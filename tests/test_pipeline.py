@@ -2611,5 +2611,69 @@ def test_canonicalize_singularizes_izes_azes_ozes_and_wave2_merge(tmp_path: Path
     assert merged["opportunities"][0]["audit"]["verdict"] == "BUILD"
 
 
+def test_domain_strength_counts_for_all_result_categories() -> None:
+    """Item 2: Domain strength affects every result category (articles, forums, official, other, tools)."""
+    from pipeline.step3_serp_audit import apply_audit_guardrails
+
+    # Articles on authority sites like irs.gov / investopedia.com must NOT score 7.5/10 "easy"
+    authority_articles = [
+        SerpResultClassification(position=1, domain="www.irs.gov", category="article"),
+        SerpResultClassification(position=2, domain="www.investopedia.com", category="article"),
+        SerpResultClassification(position=3, domain="www.nerdwallet.com", category="article"),
+    ]
+    indie_articles = [
+        SerpResultClassification(position=1, domain="indieblog1.example", category="article"),
+        SerpResultClassification(position=2, domain="indieblog2.example", category="article"),
+        SerpResultClassification(position=3, domain="indieblog3.example", category="article"),
+    ]
+    auth_score = compute_competition_score(authority_articles)
+    indie_score = compute_competition_score(indie_articles)
+    assert auth_score == pytest.approx(2.5)
+    assert indie_score == pytest.approx(7.5)
+    assert auth_score < config.MIN_BUILD_COMPETITION_SCORE
+
+    # Forums: indie forum (10.0) > major platform forum like reddit.com (6.5) > authority forum (5.0)
+    indie_forum = compute_competition_score([SerpResultClassification(position=1, domain="nicheforum.example", category="forum")])
+    reddit_forum = compute_competition_score([SerpResultClassification(position=1, domain="www.reddit.com", category="forum")])
+    auth_forum = compute_competition_score([SerpResultClassification(position=1, domain="community.shopify.com", category="forum")])
+    assert indie_forum > reddit_forum > auth_forum
+
+    # Non-tool categories on .gov / .edu sites also count as authority
+    gov_other = compute_competition_score([SerpResultClassification(position=1, domain="pvwatts.nlr.gov", category="other")])
+    indie_other = compute_competition_score([SerpResultClassification(position=1, domain="indiedir.example", category="other")])
+    assert gov_other < indie_other
+
+    # Guardrail forces SKIP when strong authority articles push competition below MIN_BUILD_COMPETITION_SCORE
+    raw_audit = SerpAuditResult(
+        keyword="quarterly tax rules",
+        has_clear_tool_intent=True,
+        is_navigational=False,
+        google_widget_blocks_clicks=False,
+        answered_by_one_line_fact=False,
+        result_classifications=authority_articles,
+        weakness_reasons=["Articles only"],
+        execution_type="Client-Side",
+        verdict="BUILD",
+    )
+    guarded = apply_audit_guardrails(raw_audit, "quarterly tax rules")
+    assert guarded.verdict == "SKIP"
+
+    df = rank_opportunities_dataframe(
+        [
+            {
+                "keyword": "quarterly tax rules",
+                "industry": "fintech_freelance",
+                "normalized_interest": 50.0,
+                "cross_industry_interest": 50.0,
+                "trend_slope": "stable",
+                "audit": raw_audit.model_dump(),
+            }
+        ]
+    )
+    assert df.loc[0, "competition_score"] == pytest.approx(2.5)
+    assert df.loc[0, "verdict"] == "SKIP"
+
+
+
 
 

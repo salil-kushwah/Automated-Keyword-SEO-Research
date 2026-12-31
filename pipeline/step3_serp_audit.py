@@ -57,7 +57,7 @@ class SerpAuditResult(BaseModel):
 def compute_competition_score(
     classifications: list[SerpResultClassification | dict[str, Any]],
 ) -> float:
-    """Compute a deterministic 0-10 competition weakness score from result categories.
+    """Compute a deterministic 0-10 competition weakness score using category AND domain strength.
 
     Higher score = weaker competition (easier to outrank with a dedicated micro-tool).
     Top organic ranks carry higher weight (`max(1, 6 - pos)` for ranks 1-5, `1` for 6-10).
@@ -70,8 +70,9 @@ def compute_competition_score(
     for item in classifications:
         pos = int(item.position if isinstance(item, SerpResultClassification) else item.get("position", 5))
         cat = str(item.category if isinstance(item, SerpResultClassification) else item.get("category", "other"))
+        dom = str(item.domain if isinstance(item, SerpResultClassification) else item.get("domain", ""))
         rank_weight = float(max(1, 6 - pos))
-        cat_score = float(config.CATEGORY_WEAKNESS_WEIGHTS.get(cat, 5.0))
+        cat_score = config.get_category_weakness_score(cat, dom)
         weighted_sum += rank_weight * cat_score
         total_weight += rank_weight
 
