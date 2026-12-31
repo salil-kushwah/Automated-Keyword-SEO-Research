@@ -1,0 +1,14 @@
+# Secrets
+.env
+api keys.txt
+
+# Virtual environment & Python cache
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Pipeline data & outputs
+data/
+output/
+
