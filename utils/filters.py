@@ -122,6 +122,70 @@ def canonicalize_for_dedup(keyword: str) -> str:
     return " ".join(core)
 
 
+from urllib.parse import urlparse
+
+_MULTI_LABEL_PUBLIC_SUFFIXES: set[str] = {
+    "co.uk",
+    "org.uk",
+    "gov.uk",
+    "ac.uk",
+    "com.au",
+    "net.au",
+    "org.au",
+    "co.nz",
+    "co.jp",
+    "com.br",
+    "co.in",
+}
+_GENERIC_CORE_STRIP_WORDS: set[str] = {"online", "free", "tool", "tools", "app", "apps"}
+
+
+def extract_root_domain(domain_or_url: str) -> str:
+    """Extract normalized registrable root domain (e.g. `apps.irs.gov` -> `irs.gov`)."""
+    raw = domain_or_url.strip().lower()
+    if not raw:
+        return ""
+    if "://" in raw:
+        raw = urlparse(raw).netloc.lower()
+    host = raw.split("/")[0].split(":")[0]
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return ""
+    parts = [p for p in host.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    last_two = ".".join(parts[-2:])
+    if last_two in _MULTI_LABEL_PUBLIC_SUFFIXES and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return last_two
+
+
+def find_exact_match_domains(
+    keyword: str,
+    domains: list[str],
+    *,
+    top_n: int = 5,
+) -> list[str]:
+    """Return top-N root domains whose SLD stem exactly matches the query (EMD check)."""
+    kw_tokens = re.findall(r"[a-z0-9]+", keyword.lower())
+    if not kw_tokens:
+        return []
+    kw_full = "".join(kw_tokens)
+    core_tokens = [t for t in kw_tokens if t not in _GENERIC_CORE_STRIP_WORDS]
+    kw_core = "".join(core_tokens) if core_tokens else kw_full
+
+    matched: list[str] = []
+    for dom in domains[:top_n]:
+        root = extract_root_domain(dom)
+        if not root:
+            continue
+        stem = re.sub(r"[^a-z0-9]", "", root.split(".")[0].lower())
+        if len(stem) >= 5 and stem in {kw_full, kw_core} and root not in matched:
+            matched.append(root)
+    return matched
+
+
 def is_skipped_domain(
     domain: str,
     skip_domains: set[str] | frozenset[str] | None = None,

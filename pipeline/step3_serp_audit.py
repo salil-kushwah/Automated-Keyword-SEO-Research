@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -15,12 +15,17 @@ from pydantic import BaseModel, Field
 
 import config
 from utils.cache import DiskCache, compute_md5
-from utils.filters import has_stale_year, matches_blocklist
+from utils.filters import (
+    extract_root_domain,
+    find_exact_match_domains,
+    has_stale_year,
+    matches_blocklist,
+)
 from utils.keyword_planner import load_gkp_metrics
 from utils.llm import default_genai_client_factory, generate_structured_json
 from utils.storage import atomic_write_json, upsert_records
 
-SERP_AUDIT_PROMPT_VERSION = "v5"
+SERP_AUDIT_PROMPT_VERSION = "v6"
 
 ResultCategory = Literal[
     "big_site_tool",
@@ -306,8 +311,33 @@ def fetch_serper_serp(
     return data, False
 
 
+def detect_brand_serp_signals(
+    keyword: str,
+    domains: list[str],
+    *,
+    top_n: int = 5,
+    dominant_threshold: int = config.SERP_DOMINANT_ROOT_THRESHOLD,
+) -> tuple[str | None, int, list[str]]:
+    """Detect general brand/domain dominance and exact-match domain review flags.
+
+    Returns `(dominant_root, dominant_count, exact_match_roots)`:
+    - `dominant_root` is set when a single root domain holds `>= dominant_threshold` of top N.
+    - `exact_match_roots` lists top-N root domains matching the query (flag for review, never auto-skip).
+    """
+    top_roots = [extract_root_domain(d) for d in domains[:top_n] if extract_root_domain(d)]
+    dominant_root: str | None = None
+    dominant_count = 0
+    if top_roots:
+        root, count = Counter(top_roots).most_common(1)[0]
+        if count >= dominant_threshold:
+            dominant_root = root
+            dominant_count = count
+    emd_roots = find_exact_match_domains(keyword, domains, top_n=top_n)
+    return dominant_root, dominant_count, emd_roots
+
+
 def build_serp_audit_prompt(keyword: str, serp_summary: dict[str, Any]) -> str:
-    """Build strict anti-hallucination SERP classification prompt for Gemini v5."""
+    """Build strict anti-hallucination SERP classification prompt for Gemini v6."""
     serp_json = json.dumps(serp_summary, indent=2, ensure_ascii=False)
     sample_big = ", ".join(sorted(config.BIG_TOOL_DOMAINS)[:15])
     return (
@@ -324,16 +354,15 @@ def build_serp_audit_prompt(keyword: str, serp_summary: dict[str, Any]) -> str:
         "   - 'app_store': Google Play, Apple App Store, Microsoft Store, Chrome Web Store\n"
         "   - 'other': directory, video, shopping listing, or unrelated page\n"
         "3. Set has_clear_tool_intent=false if:\n"
-        "   a) The query is troubleshooting, error, review, or info-only ('not uploading', 'review', 'fix', 'examples').\n"
-        "   b) The query is an unrelated homonym (e.g., 'ssl tax rate', 'binomial pdf').\n"
+        "   a) The query seeks troubleshooting, error help, reviews, or definitions rather than an interactive utility.\n"
+        "   b) The query mixes unrelated concepts or homonyms.\n"
         "   c) The SERP is dominated by mobile/desktop app stores for a native app rather than a web tool.\n"
         "4. Set is_navigational=true ONLY when users want ONE specific website, SaaS product, "
-        "or publisher's branded tool (e.g., 'cargo planner', 'wise price calculator', 'rent vs buy calculator nyt').\n"
-        "   Generic utility queries (e.g., 'freelance hourly rate') and third-party ecosystem/fee calculators "
-        "(e.g., 'stripe fee calculator', 'paypal fee check', 'fiverr fees') are NOT navigational (set "
-        "is_navigational=false), even if an official brand page or exact-match generic domain appears.\n"
+        "or named publisher's own branded tool.\n"
+        "   Generic utility queries and third-party ecosystem fee/rate tools (for a platform or payment network) "
+        "are NOT navigational (set is_navigational=false), even if an official brand page or exact-match generic domain appears.\n"
         "5. Set answered_by_one_line_fact=true if the query is answered by a simple one-line fact, "
-        "definition, or single static number (e.g., 'how much is a board foot' definition).\n"
+        "definition, or single static number.\n"
         "6. Set google_widget_blocks_clicks=true if has_answer_box or has_knowledge_graph satisfies "
         "the query directly on Google.\n"
         "7. Classify execution_type as 'Client-Side' (pure browser JS/WASM) or 'Oracle-Backend' (DNS/SSL/API server needed).\n"
@@ -348,9 +377,10 @@ def apply_audit_guardrails(
     keyword: str,
     *,
     monthly_searches: int | None = None,
+    top_domains: list[str] | None = None,
+    review_reasons_out: list[str] | None = None,
 ) -> SerpAuditResult:
-    """Apply big-domain upgrades, navigational overrides, and compute the verdict in Python."""
-    kw_lower = keyword.strip().lower()
+    """Apply domain upgrades, general brand concentration / EMD rules, and compute verdict in Python."""
     is_nav = audit.is_navigational
 
     upgraded_classes = [
@@ -360,11 +390,25 @@ def apply_audit_guardrails(
         for item in audit.result_classifications
     ]
 
-    if kw_lower in config.NAVIGATIONAL_FORCE_SKIP:
+    serp_domains = (
+        list(top_domains)
+        if top_domains is not None
+        else [item.domain for item in upgraded_classes if item.domain]
+    )
+    dominant_root, dominant_count, emd_roots = detect_brand_serp_signals(keyword, serp_domains)
+    reasons = list(audit.weakness_reasons)
+    if dominant_root is not None:
         is_nav = True
+        msg = f"Brand concentration: '{dominant_root}' holds {dominant_count}/5 top results"
+        if msg not in reasons:
+            reasons.append(msg)
+
+    if emd_roots and review_reasons_out is not None:
+        emd_msg = f"Exact-match domain in top 5 ({', '.join(emd_roots)}) - verify not a brand"
+        if emd_msg not in review_reasons_out:
+            review_reasons_out.append(emd_msg)
 
     comp_score = compute_competition_score(upgraded_classes) if upgraded_classes else None
-    reasons = list(audit.weakness_reasons)
     verdict = compute_verdict_from_signals(
         keyword=keyword,
         has_clear_tool_intent=audit.has_clear_tool_intent,
@@ -403,10 +447,16 @@ def _audit_serp_with_gemini_raw(
     exhausted_models: set[str] | None = None,
     model_used_out: list[str] | None = None,
     monthly_searches: int | None = None,
+    review_reasons_out: list[str] | None = None,
 ) -> tuple[SerpAIClassification, SerpAuditResult, bool, Any | None]:
-    """Classify SERP via Gemini v5 (AI only classifies) and compute verdict in Python."""
+    """Classify SERP via Gemini v6 (AI only classifies) and compute verdict in Python."""
     serp_md5 = compute_md5(serp_summary)
     fallbacks = list(fallback_models if fallback_models is not None else config.GEMINI_FALLBACK_MODELS)
+    serp_domains = [
+        str(r.get("domain") or "")
+        for r in serp_summary.get("organic_results", [])
+        if r.get("domain")
+    ]
     for m in dict.fromkeys([model_name, *fallbacks]):
         envelope = cache.get_envelope(
             {
@@ -422,7 +472,13 @@ def _audit_serp_with_gemini_raw(
                 model_used_out.append(str((envelope.get("metadata") or {}).get("model") or m))
             return (
                 raw_ai,
-                apply_audit_guardrails(raw_ai, keyword, monthly_searches=monthly_searches),
+                apply_audit_guardrails(
+                    raw_ai,
+                    keyword,
+                    monthly_searches=monthly_searches,
+                    top_domains=serp_domains or None,
+                    review_reasons_out=review_reasons_out,
+                ),
                 True,
                 client,
             )
@@ -456,7 +512,13 @@ def _audit_serp_with_gemini_raw(
         raw_ai.model_dump(),
         metadata={"model": actual_model, "prompt_version": SERP_AUDIT_PROMPT_VERSION},
     )
-    guarded = apply_audit_guardrails(raw_ai, keyword, monthly_searches=monthly_searches)
+    guarded = apply_audit_guardrails(
+        raw_ai,
+        keyword,
+        monthly_searches=monthly_searches,
+        top_domains=serp_domains or None,
+        review_reasons_out=review_reasons_out,
+    )
     return raw_ai, guarded, False, active_client
 
 
@@ -688,6 +750,7 @@ def run_serp_audit(
             serp_summary = extract_serp_summary(raw_serp)
             serp_extras = extract_serp_extras(raw_serp)
             audit_models_used: list[str] = []
+            review_reasons: list[str] = []
             raw_audit, audit, gemini_cached, gemini_client = _audit_serp_with_gemini_raw(
                 keyword=keyword,
                 serp_summary=serp_summary,
@@ -698,6 +761,7 @@ def run_serp_audit(
                 exhausted_models=exhausted_models,
                 model_used_out=audit_models_used,
                 monthly_searches=int(cand_monthly) if cand_monthly is not None else None,
+                review_reasons_out=review_reasons,
             )
             if gemini_cached:
                 gemini_cache_hits += 1
@@ -712,6 +776,9 @@ def run_serp_audit(
             audit_dict["weak_serp_score"] = comp_score
             audit_dict["raw_is_navigational"] = raw_audit.is_navigational
             audit_dict["model_used"] = audit_models_used[0] if audit_models_used else config.GEMINI_MODEL
+            if review_reasons:
+                audit_dict["needs_review"] = True
+                audit_dict["review_reasons"] = review_reasons
 
             new_opportunities.append(
                 {

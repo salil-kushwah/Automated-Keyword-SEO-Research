@@ -14,7 +14,11 @@ import pandas as pd
 from pydantic import BaseModel
 
 import config
-from pipeline.step3_serp_audit import compute_competition_score, compute_verdict_from_signals
+from pipeline.step3_serp_audit import (
+    compute_competition_score,
+    compute_verdict_from_signals,
+    detect_brand_serp_signals,
+)
 from utils.cache import DiskCache, compute_md5
 from utils.filters import canonicalize_for_dedup, has_stale_year
 from utils.keyword_planner import load_gkp_metrics
@@ -139,7 +143,7 @@ def _compute_opportunity_verdict(rec: dict[str, Any]) -> str:
     audit = rec.get("audit")
     if isinstance(audit, dict) and audit:
         comp_score = _resolve_competition_score(audit)
-        verdict, _, _ = _evaluate_verdict(
+        verdict, _, _, _ = _evaluate_verdict(
             kw_str,
             audit,
             norm_val,
@@ -147,11 +151,32 @@ def _compute_opportunity_verdict(rec: dict[str, Any]) -> str:
             demand_status=demand_status,
             competition_score=comp_score,
             monthly_searches=monthly_val,
+            top_domains=_extract_item_domains(rec, audit),
         )
         return verdict
     if has_stale_year(kw_str):
         return "SKIP"
     return "BUILD" if monthly_val is not None else "CANDIDATE"
+
+
+def _extract_item_domains(rec: dict[str, Any], audit: dict[str, Any] | None = None) -> list[str]:
+    """Extract top organic domains from organic_results, top_domains, or result_classifications."""
+    organic = rec.get("organic_results") or []
+    if organic:
+        return [
+            str(r.get("domain") or urlparse(str(r.get("link") or "")).netloc).lower()
+            for r in organic
+            if isinstance(r, dict) and (r.get("domain") or r.get("link"))
+        ]
+    if rec.get("top_domains"):
+        return [str(d).lower() for d in rec["top_domains"] if str(d).strip()]
+    if audit and audit.get("result_classifications"):
+        return [
+            str(c.get("domain") or "").lower()
+            for c in audit["result_classifications"]
+            if isinstance(c, dict) and c.get("domain")
+        ]
+    return []
 
 
 def flag_verdict_inconsistencies(
@@ -399,14 +424,27 @@ def _evaluate_verdict(
     demand_status: str | None = None,
     competition_score: float | None = None,
     monthly_searches: int | None = None,
-) -> tuple[str, bool, list[str]]:
-    """Compute final verdict deterministically in Python from classified signals and demand."""
-    kw_lower = keyword.strip().lower()
+    top_domains: list[str] | None = None,
+) -> tuple[str, bool, list[str], list[str]]:
+    """Compute final verdict and general brand/EMD review flags deterministically in Python."""
     is_nav = bool(audit.get("is_navigational", False))
     reasons = list(audit.get("weakness_reasons", []))
+    review_reasons: list[str] = []
 
-    if kw_lower in config.NAVIGATIONAL_FORCE_SKIP:
+    serp_domains = (
+        list(top_domains)
+        if top_domains is not None
+        else _extract_item_domains({}, audit)
+    )
+    dominant_root, dominant_count, emd_roots = detect_brand_serp_signals(keyword, serp_domains)
+    if dominant_root is not None:
         is_nav = True
+        msg = f"Brand concentration: '{dominant_root}' holds {dominant_count}/5 top results"
+        if msg not in reasons:
+            reasons.append(msg)
+    if emd_roots:
+        emd_msg = f"Exact-match domain in top 5 ({', '.join(emd_roots)}) - verify not a brand"
+        review_reasons.append(emd_msg)
 
     has_classes = bool(audit.get("result_classifications")) or competition_score is not None
     verdict = compute_verdict_from_signals(
@@ -424,7 +462,7 @@ def _evaluate_verdict(
         evaluate_trends_demand=True,
         reasons_out=reasons,
     )
-    return verdict, is_nav, reasons
+    return verdict, is_nav, reasons, review_reasons
 
 
 def rank_opportunities_dataframe(
@@ -528,7 +566,7 @@ def rank_opportunities_dataframe(
             demand_source = "unknown"
 
         comp_score = _resolve_competition_score(audit)
-        verdict, is_nav, reasons = _evaluate_verdict(
+        verdict, is_nav, reasons, brand_review_reasons = _evaluate_verdict(
             keyword,
             audit,
             norm_val,
@@ -536,6 +574,7 @@ def rank_opportunities_dataframe(
             demand_status=demand_status,
             competition_score=comp_score,
             monthly_searches=monthly_val,
+            top_domains=_extract_item_domains(item, audit),
         )
         if cpc_val is not None:
             rpm_tier = config.classify_cpc_value_tier(cpc_val)
@@ -544,6 +583,15 @@ def rank_opportunities_dataframe(
             rpm_tier = "assumed"
             value_source = "assumed"
 
+        merged_review_reasons = list(
+            dict.fromkeys(
+                [
+                    *(item.get("review_reasons") or []),
+                    *(audit.get("review_reasons") or []),
+                    *brand_review_reasons,
+                ]
+            )
+        )
         flat = {
             "keyword": keyword,
             "variants": " | ".join(item.get("variants") or []),
@@ -568,15 +616,12 @@ def rank_opportunities_dataframe(
             "trend_slope_value": float(item.get("trend_slope_value", 0.0)),
             "has_answer_box": bool(item.get("has_answer_box", False)),
             "has_knowledge_graph": bool(item.get("has_knowledge_graph", False)),
-            "needs_review": bool(item.get("needs_review", False) or audit.get("needs_review", False)),
-            "review_reason": " | ".join(
-                dict.fromkeys(
-                    [
-                        *(item.get("review_reasons") or []),
-                        *(audit.get("review_reasons") or []),
-                    ]
-                )
+            "needs_review": bool(
+                item.get("needs_review", False)
+                or audit.get("needs_review", False)
+                or merged_review_reasons
             ),
+            "review_reason": " | ".join(merged_review_reasons),
             "weakness_reasons": " | ".join(reasons),
             "top_domains": " | ".join(item.get("top_domains", [])),
             "seed": item.get("seed", ""),

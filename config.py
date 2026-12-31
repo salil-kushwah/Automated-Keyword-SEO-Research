@@ -262,17 +262,12 @@ SERPER_GL = "us"
 SERPER_NUM_RESULTS = 10
 SERPER_TIMEOUT_SEC = 15
 MAX_SERP_CANDIDATES_PER_INDUSTRY = 25
+SERP_DOMINANT_ROOT_THRESHOLD = 3
 # Use gemini-3.5-flash-lite with automatic daily-quota fallback.
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODELS: list[str] = ["gemini-3.1-flash-lite", "gemini-3.5-flash"]
 GEMINI_DELAY_SEC = 4.0
 
-# Manual navigational classification override list
-NAVIGATIONAL_FORCE_SKIP: set[str] = {
-    "cargo planner",
-    "wise price calculator",
-    "rent vs buy calculator nyt",
-}
 MIN_BUILD_COMPETITION_SCORE = 3.5
 
 # Deterministic competition scoring weights by SERP result category (Item 3 & 12)

@@ -535,16 +535,29 @@ def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> No
 def test_step3_prompt_v4_and_tool_intent_guardrail(tmp_path: Path) -> None:
     from pipeline.step3_serp_audit import SerpAIClassification, build_serp_audit_prompt
 
-    assert SERP_AUDIT_PROMPT_VERSION == "v5"
+    assert SERP_AUDIT_PROMPT_VERSION == "v6"
     assert "verdict" not in SerpAIClassification.model_fields
-    prompt = build_serp_audit_prompt("ssl tax rate", {"organic_results": []})
+    prompt = build_serp_audit_prompt("dummy target query", {"organic_results": []})
     assert "Do NOT decide BUILD/SKIP" in prompt
     assert "has_clear_tool_intent=false" in prompt
     assert "is_navigational=true" in prompt
     assert "answered_by_one_line_fact=true" in prompt
     assert "big_site_tool" in prompt
     assert "small_site_tool" in prompt
-    assert "stripe fee calculator" in prompt
+    # Item 11: No test keywords leaked into prompt instructions.
+    for leaked in (
+        "cargo planner",
+        "wise price calculator",
+        "rent vs buy calculator nyt",
+        "stripe fee calculator",
+        "paypal fee check",
+        "fiverr fees",
+        "freelance hourly rate",
+        "ssl tax rate",
+        "binomial pdf",
+        "how much is a board foot",
+    ):
+        assert leaked not in prompt.lower()
 
     # Even if a mocked LLM returns verdict="BUILD" with has_clear_tool_intent=False, Python computes SKIP.
     inconsistent_audit = _make_v3_audit(
@@ -1987,11 +2000,23 @@ def test_navigational_overrides_one_line_fact_and_competition_score(tmp_path: Pa
     assert upgraded.result_classifications[0].category == "big_site_tool"
     assert upgraded.result_classifications[1].category == "small_site_tool"
 
-    # Force-skip navigational list overrides even BUILD from model.
-    for kw in ("cargo planner", "wise price calculator", "rent vs buy calculator nyt"):
-        g = apply_audit_guardrails(base.model_copy(update={"keyword": kw}), kw)
-        assert g.is_navigational is True
-        assert g.verdict == "SKIP"
+    # Hardcoded NAVIGATIONAL_FORCE_SKIP list is gone; general root-domain concentration (>=3/5) forces SKIP.
+    assert not hasattr(config, "NAVIGATIONAL_FORCE_SKIP")
+    brand_dominated = base.model_copy(
+        update={
+            "keyword": "generic product pricing",
+            "result_classifications": [
+                SerpResultClassification(position=1, domain="brand.example", category="official_page"),
+                SerpResultClassification(position=2, domain="docs.brand.example", category="article"),
+                SerpResultClassification(position=3, domain="www.brand.example", category="article"),
+                SerpResultClassification(position=4, domain="indie1.example", category="forum"),
+                SerpResultClassification(position=5, domain="indie2.example", category="article"),
+            ],
+        }
+    )
+    g_dom = apply_audit_guardrails(brand_dominated, "generic product pricing")
+    assert g_dom.is_navigational is True
+    assert g_dom.verdict == "SKIP"
 
     # Without allowlist, raw navigational decision from classifier is respected (no silent un-skipping).
     raw_nav = base.model_copy(update={"keyword": "stripe fee calculator", "is_navigational": True, "verdict": "SKIP"})
@@ -3326,8 +3351,105 @@ def test_verdict_consistency_check_flags_both_on_4_of_5_shared_urls() -> None:
     opp_counter_same = {**opp_counter, "audit": opp_check["audit"]}
     df_same = rank_opportunities_dataframe([opp_check, opp_counter_same])
     assert len(df_same) == 1
-    assert bool(df_same.loc[0, "needs_review"]) is False
-    assert df_same.loc[0, "review_reason"] == ""
+    assert "Inconsistent verdict" not in df_same.loc[0, "review_reason"]
+
+    # Non-EMD shared URLs agreeing on verdict have needs_review=False.
+    non_emd_urls = [
+        {"position": i, "link": f"https://generic{i}.example/page", "domain": f"generic{i}.example"}
+        for i in range(1, 6)
+    ]
+    df_clean = rank_opportunities_dataframe(
+        [
+            {**opp_check, "organic_results": non_emd_urls},
+            {**opp_counter_same, "organic_results": non_emd_urls},
+        ]
+    )
+    assert len(df_clean) == 1
+    assert bool(df_clean.loc[0, "needs_review"]) is False
+    assert df_clean.loc[0, "review_reason"] == ""
+
+
+def test_general_brand_concentration_and_exact_match_review_without_hardcoding() -> None:
+    """Item 11: Handle brand dominance (>=3/5), EMD review flagging, and authority SERPs without hardcoding."""
+    assert not hasattr(config, "NAVIGATIONAL_FORCE_SKIP")
+
+    def _serp_opp(kw: str, classes: list[tuple[str, str]]) -> dict:
+        return {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "keyword": kw,
+            "industry": "fintech_freelance",
+            "monthly_searches": 1000,
+            "normalized_interest": 30.0,
+            "cross_industry_interest": 30.0,
+            "trend_slope": "stable",
+            "top_domains": [dom for dom, _ in classes],
+            "organic_results": [
+                {"position": idx, "domain": dom, "link": f"https://{dom}/p{idx}"}
+                for idx, (dom, _) in enumerate(classes, start=1)
+            ],
+            "audit": {
+                "keyword": kw,
+                "has_clear_tool_intent": True,
+                "is_navigational": False,
+                "google_widget_blocks_clicks": False,
+                "answered_by_one_line_fact": False,
+                "result_classifications": [
+                    {"position": idx, "domain": dom, "category": cat}
+                    for idx, (dom, cat) in enumerate(classes, start=1)
+                ],
+                "weakness_reasons": [],
+                "execution_type": "Client-Side",
+            },
+        }
+
+    # 1) "wise price calculator": wise.com holds 4 of top 5 -> skipped by general root-domain rule (>=3/5)
+    opp_wise = _serp_opp(
+        "wise price calculator",
+        [
+            ("wise.com", "official_page"),
+            ("wise.com", "small_site_tool"),
+            ("wise.com", "article"),
+            ("wise.com", "official_page"),
+            ("br.lk", "small_site_tool"),
+        ],
+    )
+    # 2) "rent vs buy calculator nyt": authority domain strength -> competition < 3.5 -> skipped without hardcoding
+    opp_nyt = _serp_opp(
+        "rent vs buy calculator nyt",
+        [
+            ("www.nytimes.com", "small_site_tool"),
+            ("www.reddit.com", "forum"),
+            ("www.nerdwallet.com", "small_site_tool"),
+            ("www.nytimes.com", "article"),
+            ("www.calculator.net", "small_site_tool"),
+        ],
+    )
+    # 3) "cargo planner": exact-match domain cargo-planner.com -> flagged for review, NOT auto-skipped
+    opp_cargo = _serp_opp(
+        "cargo planner",
+        [
+            ("cargo-planner.com", "small_site_tool"),
+            ("www.pier2pier.com", "small_site_tool"),
+            ("www.capterra.com", "other"),
+            ("www.cargoespi.com", "small_site_tool"),
+            ("loggy.pl", "article"),
+        ],
+    )
+
+    df = rank_opportunities_dataframe([opp_wise, opp_nyt, opp_cargo])
+    by_kw = df.set_index("keyword").to_dict(orient="index")
+
+    assert by_kw["wise price calculator"]["verdict"] == "SKIP"
+    assert by_kw["wise price calculator"]["is_navigational"] is True
+    assert "wise.com" in by_kw["wise price calculator"]["weakness_reasons"]
+
+    assert by_kw["rent vs buy calculator nyt"]["verdict"] == "SKIP"
+
+    # Exact-match domain flags for review without auto-skipping!
+    assert by_kw["cargo planner"]["verdict"] == "BUILD"
+    assert by_kw["cargo planner"]["needs_review"] is True
+    assert "cargo-planner.com" in by_kw["cargo planner"]["review_reason"]
+
 
 
 
