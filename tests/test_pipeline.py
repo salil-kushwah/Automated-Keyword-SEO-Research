@@ -3556,6 +3556,35 @@ def test_sitemap_miner_shares_domain_limit_fairly_across_industries() -> None:
     }
 
 
+def test_step3_candidate_selection_mixes_high_medium_and_long_tail_demand() -> None:
+    """Item 14: Step 3 selects across high, medium, and long-tail demand instead of only top 25."""
+    from pipeline.step3_serp_audit import select_candidates_per_industry
+
+    # 90 keywords ranked descending from 90.0 down to 1.0
+    candidates = [
+        {
+            "keyword": f"kw-{i:02d}",
+            "industry": "dev_ai",
+            "cross_industry_interest": float(91 - i),
+            "normalized_interest": float(91 - i),
+        }
+        for i in range(1, 91)
+    ]
+
+    selected = select_candidates_per_industry(candidates, industry="dev_ai", max_per_industry=25)
+    assert len(selected) == 25
+    demands = [item["cross_industry_interest"] for item in selected]
+    high_hits = [d for d in demands if d > 60.0]
+    medium_hits = [d for d in demands if 30.0 < d <= 60.0]
+    long_tail_hits = [d for d in demands if d <= 30.0]
+    assert len(high_hits) >= 7
+    assert len(medium_hits) >= 7
+    assert len(long_tail_hits) >= 7
+    # Ensure deep long-tail (not just top 25) is represented
+    assert min(demands) <= 10.0
+
+
+
 
 
 

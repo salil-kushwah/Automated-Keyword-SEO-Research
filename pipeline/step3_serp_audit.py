@@ -568,6 +568,88 @@ def audit_serp_with_gemini(
     return guarded, from_cache, active_client
 
 
+def _candidate_demand_key(item: dict[str, Any]) -> tuple[int, float]:
+    """Return `(is_measured, demand_value)` sort key descending for candidate selection."""
+    for field in ("cross_industry_interest", "normalized_interest", "avg_interest"):
+        val = item.get(field)
+        if val is not None:
+            return (1, float(val))
+    return (0, -1.0)
+
+
+def _select_stratified_for_industry(
+    ind_items: list[dict[str, Any]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Mix high, medium, and long-tail demand keywords up to `limit` items."""
+    if limit <= 0 or len(ind_items) <= limit:
+        return list(ind_items)
+
+    ordered = sorted(ind_items, key=_candidate_demand_key, reverse=True)
+    measured = [item for item in ordered if _candidate_demand_key(item)[0] == 1]
+    unknown = [item for item in ordered if _candidate_demand_key(item)[0] == 0]
+
+    if not measured:
+        return unknown[:limit]
+
+    if len(measured) < 3 or limit < 3:
+        chosen = measured[:limit]
+        if len(chosen) < limit:
+            chosen.extend(unknown[: limit - len(chosen)])
+        return chosen
+
+    n = len(measured)
+    b1 = max(1, n // 3)
+    b2 = max(b1 + 1, (2 * n) // 3)
+    bands = [
+        list(measured[:b1]),      # High demand
+        list(measured[b1:b2]),    # Medium demand
+        list(measured[b2:]),      # Long-tail demand
+    ]
+
+    # Allocate slots round-robin across high, medium, and long-tail bands.
+    band_targets = [0, 0, 0]
+    for slot in range(min(limit, len(measured))):
+        band_targets[slot % 3] += 1
+
+    picked: list[dict[str, Any]] = []
+    used_indices: set[int] = set()
+    band_offsets = [0, b1, b2]
+
+    for b_idx, (band, target) in enumerate(zip(bands, band_targets)):
+        if not band or target <= 0:
+            continue
+        if target >= len(band):
+            chosen_positions = list(range(len(band)))
+        elif target == 1:
+            chosen_positions = [0]
+        else:
+            # Spread picks evenly across the band so deep long-tail items are sampled too.
+            chosen_positions = [
+                round(i * (len(band) - 1) / (target - 1)) for i in range(target)
+            ]
+        seen_local: set[int] = set()
+        for pos in chosen_positions:
+            if pos in seen_local:
+                continue
+            seen_local.add(pos)
+            global_idx = band_offsets[b_idx] + pos
+            if global_idx not in used_indices:
+                used_indices.add(global_idx)
+                picked.append(measured[global_idx])
+
+    # Fill any shortfall from rounding/dedup or unknown-demand items.
+    for idx, item in enumerate(measured):
+        if len(picked) >= limit:
+            break
+        if idx not in used_indices:
+            used_indices.add(idx)
+            picked.append(item)
+    if len(picked) < limit:
+        picked.extend(unknown[: limit - len(picked)])
+    return picked[:limit]
+
+
 def select_candidates_per_industry(
     candidates: list[dict[str, Any]],
     *,
@@ -575,7 +657,7 @@ def select_candidates_per_industry(
     max_per_industry: int = config.MAX_SERP_CANDIDATES_PER_INDUSTRY,
     max_candidates: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Select surviving non-stale candidates up to `max_per_industry` per industry."""
+    """Select surviving non-stale candidates up to `max_per_industry`, mixing demand tiers."""
     filtered = [
         item
         for item in candidates
@@ -585,13 +667,13 @@ def select_candidates_per_industry(
     if max_candidates is not None:
         return filtered[:max_candidates] if max_candidates > 0 else filtered
 
-    counts: dict[str, int] = defaultdict(int)
-    selected: list[dict[str, Any]] = []
+    by_industry: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in filtered:
-        ind = str(item.get("industry") or "general")
-        if max_per_industry <= 0 or counts[ind] < max_per_industry:
-            counts[ind] += 1
-            selected.append(item)
+        by_industry[str(item.get("industry") or "general")].append(item)
+
+    selected: list[dict[str, Any]] = []
+    for ind_items in by_industry.values():
+        selected.extend(_select_stratified_for_industry(ind_items, max_per_industry))
     return selected
 
 
