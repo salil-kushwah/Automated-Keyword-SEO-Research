@@ -253,6 +253,61 @@ def test_step2_trends_filters_dead_and_resumes_after_429(tmp_path: Path) -> None
     mock_sleep_2.assert_called_once_with(2.0)
 
 
+def test_step2_trends_rescues_masked_keywords(tmp_path: Path) -> None:
+    raw_path = tmp_path / "1_raw_keywords.json"
+    out_path = tmp_path / "2_trend_filtered.json"
+    cache_dir = tmp_path / "cache"
+
+    raw_keywords = [
+        {"keyword": "pdf converter", "seed": "pdf", "modifier": "converter"},
+        {"keyword": "stripe fee calculator", "seed": "stripe fee", "modifier": "calculator"},
+        {"keyword": "bulk ssl expiry checker", "seed": "ssl", "modifier": "bulk"},
+    ]
+    raw_path.write_text(json.dumps({"keywords": raw_keywords}), encoding="utf-8")
+
+    dates = pd.date_range("2022-01-01", periods=6, freq="YS")
+    # Pass 1: mega head term hits 100 and compresses niche tools to 0.
+    df_pass_1 = pd.DataFrame(
+        {
+            "pdf converter": [80, 85, 90, 95, 100, 100],
+            "stripe fee calculator": [0, 0, 0, 0, 0, 0],
+            "bulk ssl expiry checker": [0, 0, 0, 0, 0, 0],
+            "isPartial": [False] * 6,
+        },
+        index=dates,
+    )
+    # Rescue pass: without "pdf converter", the niche tools show real demand.
+    df_rescue = pd.DataFrame(
+        {
+            "stripe fee calculator": [20, 25, 30, 35, 40, 50],
+            "bulk ssl expiry checker": [10, 12, 15, 18, 20, 25],
+            "isPartial": [False] * 6,
+        },
+        index=dates,
+    )
+
+    mock_client = MagicMock()
+    mock_client.interest_over_time.side_effect = [df_pass_1, df_rescue]
+
+    with patch("pipeline.step2_trends.time.sleep"):
+        result = run_trends_filter(
+            input_path=raw_path,
+            output_path=out_path,
+            cache_dir=cache_dir,
+            min_avg_interest=1.0,
+            trendreq_factory=lambda: mock_client,
+            delay_sec=0.0,
+            rescue_passes=1,
+            masked_sibling_peak=75.0,
+        )
+
+    assert result["partial"] is False
+    assert result["rescued_count"] == 2
+    assert result["surviving_count"] == 3
+    rescued_kws = {c["keyword"] for c in result["candidates"] if c.get("rescued_from_batch_masking")}
+    assert rescued_kws == {"stripe fee calculator", "bulk ssl expiry checker"}
+
+
 # ---------------------------------------------------------------------------
 # Stage 3: Serper.dev + Gemini SERP audit tests
 # ---------------------------------------------------------------------------

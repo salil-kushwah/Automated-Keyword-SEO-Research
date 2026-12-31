@@ -199,6 +199,7 @@ def _build_output_payload(
     network_calls: int,
     partial: bool,
     min_avg_interest: float,
+    rescued_count: int = 0,
 ) -> dict[str, Any]:
     """Build and sort the Stage 2 JSON output payload."""
     trend_rank = {"growing": 2, "stable": 1, "declining": 0}
@@ -221,6 +222,7 @@ def _build_output_payload(
         "total_input_keywords": total_input,
         "filtered_out_count": len(records) - len(surviving),
         "surviving_count": len(surviving),
+        "rescued_count": rescued_count,
         "cache_hits": cache_hits,
         "network_calls": network_calls,
         "min_avg_interest": min_avg_interest,
@@ -233,6 +235,90 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _evaluate_batches(
+    batches: list[list[dict[str, Any]]],
+    *,
+    cache: DiskCache,
+    client: TrendReq | None,
+    trendreq_factory: Callable[[], TrendReq],
+    delay_sec: float,
+    max_retries: int,
+    backoff_base_sec: float,
+    min_avg_interest: float,
+    masked_sibling_peak: float,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], int, int, int, TrendReq | None, bool]:
+    """Evaluate 5-keyword batches and detect candidates masked by high-peak siblings."""
+    evaluated_map: dict[str, dict[str, Any]] = {}
+    masked_items: list[dict[str, Any]] = []
+    completed = 0
+    cache_hits = 0
+    network_calls = 0
+    active_client = client
+
+    for batch in batches:
+        batch_kws = [item["keyword"] for item in batch]
+        try:
+            series_map, from_cache, active_client = fetch_trends_batch(
+                batch_keywords=batch_kws,
+                cache=cache,
+                trendreq_client=active_client,
+                trendreq_factory=trendreq_factory,
+                delay_sec=delay_sec,
+                max_retries=max_retries,
+                backoff_base_sec=backoff_base_sec,
+            )
+        except TrendsRateLimitError:
+            return (
+                evaluated_map,
+                masked_items,
+                completed,
+                cache_hits,
+                network_calls,
+                active_client,
+                True,
+            )
+
+        if from_cache:
+            cache_hits += 1
+        else:
+            network_calls += 1
+        completed += 1
+
+        batch_records: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        max_batch_peak = 0.0
+        for item in batch:
+            kw = item["keyword"]
+            metrics = analyze_interest_series(series_map.get(kw, []))
+            max_batch_peak = max(max_batch_peak, metrics["peak_interest"])
+            record = {
+                "keyword": kw,
+                "seed": item.get("seed", ""),
+                "modifier": item.get("modifier", ""),
+                "source_queries": item.get("source_queries", []),
+                **metrics,
+            }
+            evaluated_map[kw] = record
+            batch_records.append((item, record))
+
+        if max_batch_peak >= masked_sibling_peak:
+            for item, record in batch_records:
+                if (
+                    record["avg_interest"] < min_avg_interest
+                    and record["peak_interest"] < masked_sibling_peak
+                ):
+                    masked_items.append(item)
+
+    return (
+        evaluated_map,
+        masked_items,
+        completed,
+        cache_hits,
+        network_calls,
+        active_client,
+        False,
+    )
+
+
 def run_trends_filter(
     input_path: Path | None = None,
     output_path: Path | None = None,
@@ -242,8 +328,10 @@ def run_trends_filter(
     delay_sec: float = config.TRENDS_DELAY_SEC,
     max_retries: int = config.TRENDS_MAX_RETRIES,
     backoff_base_sec: float = config.TRENDS_BACKOFF_BASE_SEC,
+    rescue_passes: int = config.TRENDS_RESCUE_PASSES,
+    masked_sibling_peak: float = config.TRENDS_MASKED_SIBLING_PEAK,
 ) -> dict[str, Any]:
-    """Run Stage 2 Google Trends filtering with graceful 429 progress saving."""
+    """Run Stage 2 Google Trends filtering with masked-keyword rescue & 429 resume."""
     in_file = Path(input_path or config.RAW_KEYWORDS_PATH)
     out_file = Path(output_path or config.TREND_FILTERED_PATH)
     cache = DiskCache(Path(cache_dir or config.CACHE_DIR), namespace="trends")
@@ -251,68 +339,87 @@ def run_trends_filter(
     raw_keywords = _load_raw_keywords(in_file)
     batches = chunk_keywords(raw_keywords, batch_size=config.TRENDS_BATCH_SIZE)
 
-    evaluated: list[dict[str, Any]] = []
-    cache_hits = 0
-    network_calls = 0
-    completed_batches = 0
-    client: TrendReq | None = None
-    hit_rate_limit = False
+    (
+        evaluated_map,
+        masked_items,
+        completed_batches,
+        cache_hits,
+        network_calls,
+        client,
+        hit_rate_limit,
+    ) = _evaluate_batches(
+        batches,
+        cache=cache,
+        client=None,
+        trendreq_factory=trendreq_factory,
+        delay_sec=delay_sec,
+        max_retries=max_retries,
+        backoff_base_sec=backoff_base_sec,
+        min_avg_interest=min_avg_interest,
+        masked_sibling_peak=masked_sibling_peak,
+    )
 
-    for batch in batches:
-        batch_kws = [item["keyword"] for item in batch]
-        try:
-            series_map, from_cache, client = fetch_trends_batch(
-                batch_keywords=batch_kws,
+    total_batches = len(batches)
+    rescued_count = 0
+
+    if not hit_rate_limit and rescue_passes > 0 and masked_items:
+        pending_rescue = masked_items
+        for _ in range(rescue_passes):
+            if not pending_rescue:
+                break
+            rescue_batches = chunk_keywords(
+                pending_rescue, batch_size=config.TRENDS_BATCH_SIZE
+            )
+            total_batches += len(rescue_batches)
+            (
+                rescue_map,
+                next_masked,
+                r_completed,
+                r_hits,
+                r_calls,
+                client,
+                hit_rate_limit,
+            ) = _evaluate_batches(
+                rescue_batches,
                 cache=cache,
-                trendreq_client=client,
+                client=client,
                 trendreq_factory=trendreq_factory,
                 delay_sec=delay_sec,
                 max_retries=max_retries,
                 backoff_base_sec=backoff_base_sec,
-            )
-        except TrendsRateLimitError:
-            hit_rate_limit = True
-            partial_payload = _build_output_payload(
-                records=evaluated,
-                total_input=len(raw_keywords),
-                completed_batches=completed_batches,
-                total_batches=len(batches),
-                cache_hits=cache_hits,
-                network_calls=network_calls,
-                partial=True,
                 min_avg_interest=min_avg_interest,
+                masked_sibling_peak=masked_sibling_peak,
             )
-            _write_json(out_file, partial_payload)
-            return partial_payload
+            completed_batches += r_completed
+            cache_hits += r_hits
+            network_calls += r_calls
 
-        if from_cache:
-            cache_hits += 1
-        else:
-            network_calls += 1
-        completed_batches += 1
+            for kw, new_rec in rescue_map.items():
+                prev_rec = evaluated_map.get(kw)
+                if prev_rec is None or new_rec["avg_interest"] > prev_rec["avg_interest"]:
+                    if (
+                        prev_rec is not None
+                        and prev_rec["avg_interest"] < min_avg_interest
+                        and new_rec["avg_interest"] >= min_avg_interest
+                    ):
+                        rescued_count += 1
+                    new_rec["rescued_from_batch_masking"] = True
+                    evaluated_map[kw] = new_rec
 
-        for item in batch:
-            kw = item["keyword"]
-            metrics = analyze_interest_series(series_map.get(kw, []))
-            evaluated.append(
-                {
-                    "keyword": kw,
-                    "seed": item.get("seed", ""),
-                    "modifier": item.get("modifier", ""),
-                    "source_queries": item.get("source_queries", []),
-                    **metrics,
-                }
-            )
+            if hit_rate_limit:
+                break
+            pending_rescue = next_masked
 
     payload = _build_output_payload(
-        records=evaluated,
+        records=list(evaluated_map.values()),
         total_input=len(raw_keywords),
         completed_batches=completed_batches,
-        total_batches=len(batches),
+        total_batches=total_batches,
         cache_hits=cache_hits,
         network_calls=network_calls,
         partial=hit_rate_limit,
         min_avg_interest=min_avg_interest,
+        rescued_count=rescued_count,
     )
     _write_json(out_file, payload)
     return payload
