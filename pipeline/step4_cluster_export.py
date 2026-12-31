@@ -95,9 +95,109 @@ def _attach_gkp_metrics(
     return enriched
 
 
+def _extract_top_urls(rec: dict[str, Any], limit: int = 5) -> set[str]:
+    """Return normalized URLs from the top `limit` organic SERP results."""
+    raw_results = rec.get("organic_results") or []
+    if raw_results:
+        return {
+            _normalize_url_for_dedup(r["link"])
+            for r in raw_results[:limit]
+            if isinstance(r, dict) and r.get("link")
+        }
+    return {
+        _normalize_url_for_dedup(str(u))
+        for u in (rec.get("top_urls") or [])[:limit]
+        if str(u).strip()
+    }
+
+
+def _extract_demand_fields(rec: dict[str, Any]) -> tuple[float | None, float | None, str | None, int | None]:
+    """Extract `(normalized_interest, cross_industry_interest, demand_status, monthly_searches)`."""
+    demand_status = rec.get("demand_status")
+    norm_raw = rec.get("normalized_interest")
+    if norm_raw is None and demand_status != "unknown":
+        norm_raw = rec.get("avg_interest")
+    norm_val = float(norm_raw) if norm_raw is not None else None
+
+    cross_raw = rec.get("cross_industry_interest")
+    if (
+        cross_raw is None
+        and norm_val is not None
+        and demand_status != "unknown"
+        and "cross_industry_interest" not in rec
+    ):
+        cross_raw = norm_val
+    cross_val = float(cross_raw) if cross_raw is not None else None
+    monthly_val = int(rec["monthly_searches"]) if rec.get("monthly_searches") is not None else None
+    return norm_val, cross_val, demand_status, monthly_val
+
+
+def _compute_opportunity_verdict(rec: dict[str, Any]) -> str:
+    """Compute Python verdict for an opportunity record."""
+    kw_str = str(rec.get("keyword") or "")
+    norm_val, cross_val, demand_status, monthly_val = _extract_demand_fields(rec)
+    audit = rec.get("audit")
+    if isinstance(audit, dict) and audit:
+        comp_score = _resolve_competition_score(audit)
+        verdict, _, _ = _evaluate_verdict(
+            kw_str,
+            audit,
+            norm_val,
+            cross_val,
+            demand_status=demand_status,
+            competition_score=comp_score,
+            monthly_searches=monthly_val,
+        )
+        return verdict
+    if has_stale_year(kw_str):
+        return "SKIP"
+    return "BUILD" if monthly_val is not None else "CANDIDATE"
+
+
+def flag_verdict_inconsistencies(
+    opportunities: list[dict[str, Any]],
+    *,
+    min_shared_urls: int = 4,
+) -> list[dict[str, Any]]:
+    """Flag both keywords for review if they share >=4 of top 5 URLs with different verdicts."""
+    flagged = [dict(item) for item in opportunities]
+    verdicts = [_compute_opportunity_verdict(item) for item in flagged]
+    url_sets = [_extract_top_urls(item, limit=5) for item in flagged]
+
+    for i in range(len(flagged)):
+        for j in range(i + 1, len(flagged)):
+            shared_count = len(url_sets[i] & url_sets[j])
+            if shared_count < min_shared_urls:
+                continue
+            if verdicts[i] == verdicts[j]:
+                continue
+            kw_i = str(flagged[i].get("keyword") or "")
+            kw_j = str(flagged[j].get("keyword") or "")
+            reason_i = (
+                f"Inconsistent verdict ({verdicts[i]} vs {verdicts[j]}) with "
+                f"'{kw_j}' sharing {shared_count}/5 top URLs"
+            )
+            reason_j = (
+                f"Inconsistent verdict ({verdicts[j]} vs {verdicts[i]}) with "
+                f"'{kw_i}' sharing {shared_count}/5 top URLs"
+            )
+            for idx, peer_kw, msg in ((i, kw_j.strip().lower(), reason_i), (j, kw_i.strip().lower(), reason_j)):
+                flagged[idx]["needs_review"] = True
+                reasons = list(flagged[idx].get("review_reasons") or [])
+                if msg not in reasons:
+                    reasons.append(msg)
+                flagged[idx]["review_reasons"] = reasons
+                peers = set(flagged[idx].get("_mismatch_peers") or ())
+                peers.add(peer_kw)
+                flagged[idx]["_mismatch_peers"] = peers
+    return flagged
+
+
 def merge_duplicate_opportunities(
     opportunities: list[dict[str, Any]],
     url_overlap_threshold: int = 3,
+    *,
+    skip_merge_on_verdict_mismatch: bool = False,
 ) -> list[dict[str, Any]]:
     """Merge duplicates comparing ONLY against each group's kept keyword (no chaining).
 
@@ -110,40 +210,15 @@ def merge_duplicate_opportunities(
 
     def _keep_rank(rec: dict[str, Any]) -> tuple[int, float, float, str]:
         kw_str = str(rec.get("keyword") or "")
-        demand_status = rec.get("demand_status")
-        norm_raw = rec.get("normalized_interest")
-        if norm_raw is None and demand_status != "unknown":
-            norm_raw = rec.get("avg_interest")
-        norm_val = float(norm_raw) if norm_raw is not None else None
-
-        cross_raw = rec.get("cross_industry_interest")
-        if cross_raw is None and norm_val is not None and demand_status != "unknown" and "cross_industry_interest" not in rec:
-            cross_raw = norm_val
-        cross_val = float(cross_raw) if cross_raw is not None else None
-        monthly_searches = int(rec["monthly_searches"]) if rec.get("monthly_searches") is not None else None
-
-        audit = rec.get("audit")
-        if isinstance(audit, dict) and audit:
-            comp_score = _resolve_competition_score(audit)
-            verdict, _, _ = _evaluate_verdict(
-                kw_str,
-                audit,
-                norm_val,
-                cross_val,
-                demand_status=demand_status,
-                competition_score=comp_score,
-                monthly_searches=monthly_searches,
-            )
-            priority = {
-                "BUILD": 4,
-                "CANDIDATE": 3,
-                "LOW_DEMAND": 2,
-                "UNKNOWN_DEMAND": 1,
-                "SKIP": 0,
-            }.get(verdict, 0)
-        else:
-            priority = 0 if has_stale_year(kw_str) else 3
-
+        norm_val, cross_val, _, monthly_searches = _extract_demand_fields(rec)
+        verdict = _compute_opportunity_verdict(rec)
+        priority = {
+            "BUILD": 4,
+            "CANDIDATE": 3,
+            "LOW_DEMAND": 2,
+            "UNKNOWN_DEMAND": 1,
+            "SKIP": 0,
+        }.get(verdict, 0)
         primary_demand = (
             float(monthly_searches)
             if monthly_searches is not None
@@ -152,29 +227,20 @@ def merge_duplicate_opportunities(
         norm_tie = norm_val if norm_val is not None else -1.0
         return (priority, primary_demand, norm_tie, kw_str)
 
-    def _extract_urls(rec: dict[str, Any]) -> set[str]:
-        raw_results = rec.get("organic_results") or []
-        if raw_results:
-            return {
-                _normalize_url_for_dedup(r["link"])
-                for r in raw_results[:5]
-                if isinstance(r, dict) and r.get("link")
-            }
-        return {
-            _normalize_url_for_dedup(str(u))
-            for u in (rec.get("top_urls") or [])[:5]
-            if str(u).strip()
-        }
-
     ordered = sorted(opportunities, key=_keep_rank, reverse=True)
     groups: list[dict[str, Any]] = []
     for item in ordered:
         kw = str(item.get("keyword") or "")
+        kw_clean = kw.strip().lower()
         canon = canonicalize_for_dedup(kw)
-        urls = _extract_urls(item)
+        urls = _extract_top_urls(item, limit=5)
 
         matched_group: dict[str, Any] | None = None
         for grp in groups:
+            if skip_merge_on_verdict_mismatch:
+                grp_peers = grp["winner"].get("_mismatch_peers") or set()
+                if kw_clean in grp_peers:
+                    continue
             if canon and canon == grp["canon"]:
                 matched_group = grp
                 break
@@ -188,11 +254,10 @@ def merge_duplicate_opportunities(
 
         if matched_group is None:
             winner = dict(item)
-            winner_kw = kw.strip().lower()
             variants = [
                 str(v).strip().lower()
                 for v in (winner.get("variants") or [])
-                if str(v).strip().lower() and str(v).strip().lower() != winner_kw
+                if str(v).strip().lower() and str(v).strip().lower() != kw_clean
             ]
             winner["variants"] = sorted(set(variants))
             groups.append({"winner": winner, "canon": canon, "urls": urls})
@@ -200,16 +265,28 @@ def merge_duplicate_opportunities(
             winner = matched_group["winner"]
             winner_kw = str(winner.get("keyword") or "").strip().lower()
             variants_set = set(winner.get("variants") or [])
-            alt_kw = kw.strip().lower()
-            if alt_kw and alt_kw != winner_kw:
-                variants_set.add(alt_kw)
+            if kw_clean and kw_clean != winner_kw:
+                variants_set.add(kw_clean)
             for v in item.get("variants") or []:
                 v_clean = str(v).strip().lower()
                 if v_clean and v_clean != winner_kw:
                     variants_set.add(v_clean)
             winner["variants"] = sorted(variants_set)
+            if item.get("needs_review"):
+                winner["needs_review"] = True
+            merged_reasons = list(winner.get("review_reasons") or [])
+            for r in item.get("review_reasons") or []:
+                if r not in merged_reasons:
+                    merged_reasons.append(r)
+            if merged_reasons:
+                winner["review_reasons"] = merged_reasons
 
-    return [grp["winner"] for grp in groups]
+    result: list[dict[str, Any]] = []
+    for grp in groups:
+        w = grp["winner"]
+        w.pop("_mismatch_peers", None)
+        result.append(w)
+    return result
 
 
 def _resolve_competition_score(audit: dict[str, Any]) -> float:
@@ -384,6 +461,8 @@ def rank_opportunities_dataframe(
         "trend_slope_value",
         "has_answer_box",
         "has_knowledge_graph",
+        "needs_review",
+        "review_reason",
         "weakness_reasons",
         "top_domains",
         "seed",
@@ -403,7 +482,8 @@ def rank_opportunities_dataframe(
 
     gkp_lookup = gkp_data if gkp_data is not None else load_gkp_metrics(gkp_path)
     enriched_opps = _attach_gkp_metrics(compatible_opps, gkp_lookup)
-    deduped = merge_duplicate_opportunities(enriched_opps)
+    flagged_opps = flag_verdict_inconsistencies(enriched_opps)
+    deduped = merge_duplicate_opportunities(flagged_opps, skip_merge_on_verdict_mismatch=True)
     verdict_priority_map = {
         "BUILD": 4,
         "CANDIDATE": 3,
@@ -488,6 +568,15 @@ def rank_opportunities_dataframe(
             "trend_slope_value": float(item.get("trend_slope_value", 0.0)),
             "has_answer_box": bool(item.get("has_answer_box", False)),
             "has_knowledge_graph": bool(item.get("has_knowledge_graph", False)),
+            "needs_review": bool(item.get("needs_review", False) or audit.get("needs_review", False)),
+            "review_reason": " | ".join(
+                dict.fromkeys(
+                    [
+                        *(item.get("review_reasons") or []),
+                        *(audit.get("review_reasons") or []),
+                    ]
+                )
+            ),
             "weakness_reasons": " | ".join(reasons),
             "top_domains": " | ".join(item.get("top_domains", [])),
             "seed": item.get("seed", ""),

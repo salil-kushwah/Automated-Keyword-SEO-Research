@@ -3266,6 +3266,71 @@ def test_verdict_calculated_strictly_in_python() -> None:
     assert apply_audit_guardrails(ai_obj, "cron expression tester", monthly_searches=500).verdict == "BUILD"
 
 
+def test_verdict_consistency_check_flags_both_on_4_of_5_shared_urls() -> None:
+    """Item 10: Sharing >=4 of top 5 URLs with different verdicts flags BOTH keywords with the reason."""
+    shared_4 = [
+        {"position": 1, "link": "https://llmtokencounter.com/", "domain": "llmtokencounter.com"},
+        {"position": 2, "link": "https://llm-calculator.com/", "domain": "llm-calculator.com"},
+        {"position": 3, "link": "https://platform.openai.com/tokenizer", "domain": "platform.openai.com"},
+        {"position": 4, "link": "https://openreplay.com/tools/llm-token-counter/", "domain": "openreplay.com"},
+    ]
+    opp_check = {
+        "schema_version": config.DATA_SCHEMA_VERSION,
+        "keyword": "llm token check",
+        "industry": "dev_ai",
+        "monthly_searches": 800,
+        "normalized_interest": 10.0,
+        "cross_industry_interest": 10.0,
+        "trend_slope": "growing",
+        "organic_results": [*shared_4, {"position": 5, "link": "https://token-calculator.net/", "domain": "token-calculator.net"}],
+        "audit": _make_v3_audit(
+            "llm token check",
+            verdict="BUILD",
+            categories=["forum", "article", "official_page", "article", "small_site_tool"],
+        ).model_dump(),
+    }
+    opp_counter = {
+        "schema_version": config.DATA_SCHEMA_VERSION,
+        "keyword": "llm token counter",
+        "industry": "dev_ai",
+        "monthly_searches": 1200,
+        "normalized_interest": 10.0,
+        "cross_industry_interest": 10.0,
+        "trend_slope": "growing",
+        "organic_results": [*shared_4, {"position": 5, "link": "https://benchlm.ai/tools/token-counter", "domain": "benchlm.ai"}],
+        "audit": {
+            **_make_v3_audit("llm token counter", verdict="SKIP", has_clear_tool_intent=False).model_dump(),
+            "result_classifications": [
+                {"position": 1, "domain": "llmtokencounter.com", "category": "small_site_tool"},
+                {"position": 2, "domain": "platform.openai.com", "category": "official_page"},
+                {"position": 3, "domain": "llm-calculator.com", "category": "small_site_tool"},
+                {"position": 4, "domain": "openreplay.com", "category": "article"},
+                {"position": 5, "domain": "benchlm.ai", "category": "small_site_tool"},
+            ],
+        },
+    }
+
+    df = rank_opportunities_dataframe([opp_check, opp_counter])
+    by_kw = df.set_index("keyword").to_dict(orient="index")
+    assert set(by_kw.keys()) == {"llm token check", "llm token counter"}
+    assert by_kw["llm token check"]["verdict"] == "BUILD"
+    assert by_kw["llm token counter"]["verdict"] == "SKIP"
+    assert by_kw["llm token check"]["needs_review"] is True
+    assert by_kw["llm token counter"]["needs_review"] is True
+    assert "4/5 top URLs" in by_kw["llm token check"]["review_reason"]
+    assert "llm token counter" in by_kw["llm token check"]["review_reason"]
+    assert "4/5 top URLs" in by_kw["llm token counter"]["review_reason"]
+    assert "llm token check" in by_kw["llm token counter"]["review_reason"]
+
+    # When both share >=4/5 URLs AND agree on verdict, they merge cleanly without a mismatch flag.
+    opp_counter_same = {**opp_counter, "audit": opp_check["audit"]}
+    df_same = rank_opportunities_dataframe([opp_check, opp_counter_same])
+    assert len(df_same) == 1
+    assert bool(df_same.loc[0, "needs_review"]) is False
+    assert df_same.loc[0, "review_reason"] == ""
+
+
+
 
 
 
