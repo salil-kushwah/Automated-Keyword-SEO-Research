@@ -57,6 +57,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to a Google Keyword Planner CSV/TSV export (imports monthly searches & CPC into data/gkp_keywords.json).",
     )
     parser.add_argument(
+        "--country",
+        "--gl",
+        dest="country",
+        default=None,
+        help="Target Google country code across Autocomplete, Trends, and Serper (default: us).",
+    )
+    parser.add_argument(
+        "--language",
+        "--hl",
+        dest="language",
+        default=None,
+        help="Target Google language code across Autocomplete, Trends, and Serper (default: en).",
+    )
+    parser.add_argument(
         "--industry",
         choices=["all", *config.INDUSTRY_CONFIGS.keys()],
         default="all",
@@ -188,17 +202,22 @@ def run_dry_run(
     industry: str = "all",
     deep: bool = False,
     wave2: bool = False,
+    country: str | None = None,
+    language: str | None = None,
 ) -> dict[str, Any]:
     """Inspect config, env keys, per-industry estimates, and cache hits with 0 API calls."""
     serper_present = bool(config.get_serper_api_key())
     gemini_present = bool(config.get_gemini_api_key())
     industries = config.get_selected_industries(industry)
+    locale = config.resolve_locale(country=country, language=language)
 
     report: dict[str, Any] = {
         "dry_run": True,
         "steps": steps,
         "industry": industry,
         "industries": industries,
+        "country": locale["gl"],
+        "language": locale["hl"],
         "deep": deep,
         "wave2": wave2,
         "serper_api_key_configured": serper_present,
@@ -208,7 +227,7 @@ def run_dry_run(
 
     print("=== DRY RUN (0 external API calls, 0 files modified) ===")
     print(f"Selected steps : {steps}")
-    print(f"Industry       : {industry} ({len(industries)} selected) | deep={deep} | wave2={wave2}")
+    print(f"Industry       : {industry} ({len(industries)} selected) | locale={locale['gl']}/{locale['hl']} | deep={deep} | wave2={wave2}")
     print(f"SERPER_API_KEY : {'configured' if serper_present else 'MISSING'}")
     print(f"GEMINI_API_KEY : {'configured' if gemini_present else 'MISSING'}")
 
@@ -237,14 +256,18 @@ def run_dry_run(
         ac_cache = DiskCache(config.CACHE_DIR, namespace="autocomplete")
         seed_queries = build_seed_queries(industry=industry)
         ac_hits = sum(
-            1 for q in seed_queries if get_cached_autocomplete(q["query"], ac_cache) is not None
+            1
+            for q in seed_queries
+            if get_cached_autocomplete(q["query"], ac_cache, gl=locale["gl"], hl=locale["hl"]) is not None
         )
         ac_misses = len(seed_queries) - ac_hits
         per_ind_queries: dict[str, dict[str, int]] = {}
         for ind_key in industries:
             ind_qs = [q for q in seed_queries if q["industry"] == ind_key]
             ind_hits = sum(
-                1 for q in ind_qs if get_cached_autocomplete(q["query"], ac_cache) is not None
+                1
+                for q in ind_qs
+                if get_cached_autocomplete(q["query"], ac_cache, gl=locale["gl"], hl=locale["hl"]) is not None
             )
             per_ind_queries[ind_key] = {
                 "queries": len(ind_qs),
@@ -284,7 +307,11 @@ def run_dry_run(
                     for b in batches
                     if _read_trends_cache_entry(
                         tr_cache,
-                        make_batch_cache_key([x["keyword"] for x in b], benchmark_keyword=bench),
+                        make_batch_cache_key(
+                            [x["keyword"] for x in b],
+                            benchmark_keyword=bench,
+                            geo=locale["trends_geo"],
+                        ),
                     )[0]
                     is not None
                 )
@@ -323,8 +350,9 @@ def run_dry_run(
                 cached_serp = get_cached_serp(
                     kw,
                     serper_cache,
-                    gl=config.SERPER_GL,
+                    gl=locale["gl"],
                     num_results=config.SERPER_NUM_RESULTS,
+                    hl=locale["hl"],
                 )
                 if cached_serp is not None:
                     serper_hits += 1
@@ -494,11 +522,23 @@ def run_pipeline(
     wave2: bool = False,
     dry_run: bool = False,
     gkp_csv: Path | None = None,
+    country: str | None = None,
+    language: str | None = None,
 ) -> dict[str, Any]:
     """Execute selected pipeline stages or dry-run inspection."""
     steps = _selected_steps(step_arg)
     if dry_run:
-        return run_dry_run(steps, industry=industry, deep=deep, wave2=wave2)
+        return run_dry_run(
+            steps,
+            industry=industry,
+            deep=deep,
+            wave2=wave2,
+            country=country,
+            language=language,
+        )
+
+    locale_overridden = country is not None or language is not None
+    locale = config.resolve_locale(country=country, language=language)
 
     results: dict[str, Any] = {}
     if gkp_csv is not None:
@@ -517,17 +557,35 @@ def run_pipeline(
         return run_wave2_pipeline(industry=industry)
 
     if "1" in steps:
-        print(f"[Step 1] Harvesting keywords from Google Autocomplete (industry={industry}, deep={deep})...")
-        res1 = run_harvest(industry=industry, deep=deep)
+        print(
+            f"[Step 1] Harvesting keywords from Google Autocomplete "
+            f"(industry={industry}, deep={deep}, locale={locale['gl']}/{locale['hl']})..."
+        )
+        res1 = (
+            run_harvest(industry=industry, deep=deep, gl=locale["gl"], hl=locale["hl"])
+            if locale_overridden
+            else run_harvest(industry=industry, deep=deep)
+        )
         results["step1"] = res1
         print(
             f"[Step 1] Done: {res1['total_unique_keywords']} unique keywords "
             f"(junk_filtered={res1['junk_filtered_count']}, cache_hits={res1['cache_hits']}, network_calls={res1['network_calls']})"
         )
+        empty_seeds = res1.get("empty_seeds") or []
+        if empty_seeds:
+            labels = ", ".join(f"{e['industry']}:{e['seed']}" for e in empty_seeds)
+            print(f"[Step 1] Empty seeds returning 0 kept keywords ({len(empty_seeds)}): {labels}")
 
     if "2" in steps:
-        print(f"[Step 2] Checking per-industry benchmarked 5-year US demand (industry={industry})...")
-        res2 = run_trends_filter(industry=industry)
+        print(
+            f"[Step 2] Checking per-industry benchmarked 5-year demand "
+            f"(industry={industry}, geo={locale['trends_geo']}, hl={locale['trends_hl']})..."
+        )
+        res2 = (
+            run_trends_filter(industry=industry, geo=locale["trends_geo"], hl=locale["trends_hl"])
+            if locale_overridden
+            else run_trends_filter(industry=industry)
+        )
         results["step2"] = res2
         print(
             f"[Step 2] Done: {res2['surviving_count']} surviving / {res2['total_input_keywords']} total "
@@ -545,9 +603,15 @@ def run_pipeline(
 
     if "3" in steps:
         print(
-            f"[Step 3] Fetching top-{config.SERPER_NUM_RESULTS} SERPs (cap={config.MAX_SERP_CANDIDATES_PER_INDUSTRY}/industry) and auditing with Gemini..."
+            f"[Step 3] Fetching top-{config.SERPER_NUM_RESULTS} SERPs "
+            f"(cap={config.MAX_SERP_CANDIDATES_PER_INDUSTRY}/industry, locale={locale['gl']}/{locale['hl']}) "
+            "and auditing with Gemini..."
         )
-        res3 = run_serp_audit(industry=industry)
+        res3 = (
+            run_serp_audit(industry=industry, gl=locale["gl"], hl=locale["hl"])
+            if locale_overridden
+            else run_serp_audit(industry=industry)
+        )
         results["step3"] = res3
         print(
             f"[Step 3] Done: audited={res3['audited_count']}, "
@@ -587,6 +651,8 @@ def main(argv: list[str] | None = None) -> int:
             wave2=args.wave2,
             dry_run=args.dry_run,
             gkp_csv=args.gkp_csv,
+            country=args.country,
+            language=args.language,
         )
         if summary.get("stopped_early"):
             return 2

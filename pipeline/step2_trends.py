@@ -213,12 +213,13 @@ def default_trendreq_factory() -> TrendReq:
 def _resolve_provider(
     trends_provider: TrendsProvider | None,
     trendreq_factory: Callable[[], TrendReq] | None,
+    hl: str = config.TRENDS_HL,
 ) -> TrendsProvider:
     if trends_provider is not None:
         return trends_provider
     if trendreq_factory is not None:
         return _TrendReqAdapter(trendreq_factory)
-    return PytrendsProvider(hl=config.TRENDS_HL, tz=config.TRENDS_TZ, timeout=(10, 25))
+    return PytrendsProvider(hl=hl, tz=config.TRENDS_TZ, timeout=(10, 25))
 
 
 def _read_trends_cache_entry(
@@ -257,6 +258,7 @@ def fetch_trends_batch(
     benchmark_keyword: str = config.DEFAULT_TRENDS_BENCHMARK,
     timeframe: str = config.TRENDS_TIMEFRAME,
     geo: str = config.TRENDS_GEO,
+    hl: str = config.TRENDS_HL,
 ) -> tuple[dict[str, list[float]], bool, TrendsProvider | None, bool, bool]:
     """Fetch 5-year interest series for up to 4 keywords + benchmark with MD5 caching.
 
@@ -278,7 +280,7 @@ def fetch_trends_batch(
         if benchmark_keyword
         else list(batch_keywords)
     )
-    provider = _resolve_provider(trends_provider, trendreq_factory)
+    provider = _resolve_provider(trends_provider, trendreq_factory, hl=hl)
     last_exc: Exception | None = None
 
     for attempt in range(max_retries + 1):
@@ -370,6 +372,8 @@ def _measure_pair_ratio(
     delay_sec: float,
     max_retries: int,
     backoff_base_sec: float,
+    geo: str = config.TRENDS_GEO,
+    hl: str = config.TRENDS_HL,
 ) -> tuple[float | None, float, float, bool, TrendsProvider | None]:
     """Compare `[term]` vs `ref_term` pairwise; return ratio only if both avg >= `min_reliable_avg`."""
     series_map, from_cache, provider, is_empty, complete_only = fetch_trends_batch(
@@ -381,6 +385,8 @@ def _measure_pair_ratio(
         max_retries=max_retries,
         backoff_base_sec=backoff_base_sec,
         benchmark_keyword=ref_term,
+        geo=geo,
+        hl=hl,
     )
     if is_empty:
         return None, 0.0, 0.0, from_cache, provider
@@ -410,6 +416,8 @@ def compute_industry_anchor_scales(
     max_retries: int = config.TRENDS_MAX_RETRIES,
     backoff_base_sec: float = config.TRENDS_BACKOFF_BASE_SEC,
     trusted_vs_anchor_out: dict[str, float] | None = None,
+    geo: str = config.TRENDS_GEO,
+    hl: str = config.TRENDS_HL,
 ) -> tuple[dict[str, float | None], int, int, TrendsProvider | None, bool]:
     """Compute multiplier per industry scaling its benchmark against `global_anchor`.
 
@@ -451,6 +459,8 @@ def compute_industry_anchor_scales(
                 delay_sec=delay_sec,
                 max_retries=max_retries,
                 backoff_base_sec=backoff_base_sec,
+                geo=geo,
+                hl=hl,
             )
         except TrendsRateLimitError:
             hit_rate_limit = True
@@ -492,6 +502,8 @@ def compute_industry_anchor_scales(
                         delay_sec=delay_sec,
                         max_retries=max_retries,
                         backoff_base_sec=backoff_base_sec,
+                        geo=geo,
+                        hl=hl,
                     )
                 except TrendsRateLimitError:
                     hit_rate_limit = True
@@ -537,6 +549,8 @@ def compute_industry_anchor_scales(
                     delay_sec=delay_sec,
                     max_retries=max_retries,
                     backoff_base_sec=backoff_base_sec,
+                    geo=geo,
+                    hl=hl,
                 )
             except TrendsRateLimitError:
                 hit_rate_limit = True
@@ -587,6 +601,8 @@ def _resolve_via_bridge(
     trusted_vs_anchor: dict[str, float],
     failed_bridges: set[str],
     bridge_terms: list[str],
+    geo: str = config.TRENDS_GEO,
+    hl: str = config.TRENDS_HL,
 ) -> tuple[
     dict[str, Any] | None,
     float | None,
@@ -626,6 +642,8 @@ def _resolve_via_bridge(
                     delay_sec=delay_sec,
                     max_retries=max_retries,
                     backoff_base_sec=backoff_base_sec,
+                    geo=geo,
+                    hl=hl,
                 )
                 hits += 1 if cal_cached else 0
                 calls += 0 if cal_cached else 1
@@ -644,6 +662,8 @@ def _resolve_via_bridge(
             max_retries=max_retries,
             backoff_base_sec=backoff_base_sec,
             benchmark_keyword=bridge,
+            geo=geo,
+            hl=hl,
         )
         hits += 1 if b_cached else 0
         calls += 0 if b_cached else 1
@@ -704,6 +724,8 @@ def _evaluate_batches(
     bridge_terms: list[str] | None = None,
     trusted_vs_anchor: dict[str, float] | None = None,
     failed_bridges: set[str] | None = None,
+    geo: str = config.TRENDS_GEO,
+    hl: str = config.TRENDS_HL,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], int, int, int, TrendsProvider | None, bool]:
     """Evaluate benchmarked batches, retrying unreliable benchmarks solo then via bridge terms."""
     evaluated_map: dict[str, dict[str, Any]] = {}
@@ -730,6 +752,8 @@ def _evaluate_batches(
                 max_retries=max_retries,
                 backoff_base_sec=backoff_base_sec,
                 benchmark_keyword=benchmark_keyword,
+                geo=geo,
+                hl=hl,
             )
         except TrendsRateLimitError:
             return (
@@ -806,6 +830,8 @@ def _evaluate_batches(
                             max_retries=max_retries,
                             backoff_base_sec=backoff_base_sec,
                             benchmark_keyword=benchmark_keyword,
+                            geo=geo,
+                            hl=hl,
                         )
                         cache_hits += 1 if p_cached else 0
                         network_calls += 0 if p_cached else 1
@@ -862,6 +888,8 @@ def _evaluate_batches(
                                 trusted_vs_anchor=active_trusted,
                                 failed_bridges=active_failed,
                                 bridge_terms=active_bridges,
+                                geo=geo,
+                                hl=hl,
                             )
                             cache_hits += b_hits
                             network_calls += b_calls
@@ -1025,6 +1053,8 @@ def run_trends_filter(
     global_anchor: str = config.TRENDS_GLOBAL_ANCHOR,
     min_reliable_benchmark_avg: float = config.TRENDS_MIN_RELIABLE_BENCHMARK_AVG,
     bridge_terms: list[str] | None = None,
+    geo: str = config.TRENDS_GEO,
+    hl: str = config.TRENDS_HL,
 ) -> dict[str, Any]:
     """Run Stage 2 per-industry & anchor-scaled Google Trends filtering."""
     in_file = Path(input_path or config.RAW_KEYWORDS_PATH)
@@ -1048,6 +1078,8 @@ def run_trends_filter(
         max_retries=max_retries,
         backoff_base_sec=backoff_base_sec,
         trusted_vs_anchor_out=trusted_vs_anchor,
+        geo=geo,
+        hl=hl,
     )
 
     all_evaluated: dict[str, dict[str, Any]] = {}
@@ -1095,6 +1127,8 @@ def run_trends_filter(
             bridge_terms=bridge_terms,
             trusted_vs_anchor=trusted_vs_anchor,
             failed_bridges=failed_bridges,
+            geo=geo,
+            hl=hl,
         )
         all_evaluated.update(evaluated_map)
         completed_batches += ind_completed
@@ -1139,6 +1173,8 @@ def run_trends_filter(
                     bridge_terms=bridge_terms,
                     trusted_vs_anchor=trusted_vs_anchor,
                     failed_bridges=failed_bridges,
+                    geo=geo,
+                    hl=hl,
                 )
                 completed_batches += r_completed
                 cache_hits += r_hits
@@ -1194,5 +1230,7 @@ def run_trends_filter(
         rescued_count=rescued_count,
         anchor_scales=anchor_scales,
     )
+    payload["geo"] = geo
+    payload["hl"] = hl
     atomic_write_json(out_file, payload)
     return payload

@@ -167,9 +167,10 @@ def make_serper_cache_key(
     keyword: str,
     gl: str = config.SERPER_GL,
     num_results: int = config.SERPER_NUM_RESULTS,
+    hl: str = config.SERPER_HL,
 ) -> dict[str, Any]:
-    """Create country- and result-count-aware cache key for Serper."""
-    return {"q": keyword, "gl": gl.lower(), "num": int(num_results)}
+    """Create country-, language-, and result-count-aware cache key for Serper."""
+    return {"q": keyword, "gl": gl.lower(), "hl": hl.lower(), "num": int(num_results)}
 
 
 def get_cached_serp(
@@ -177,12 +178,13 @@ def get_cached_serp(
     cache: DiskCache,
     gl: str = config.SERPER_GL,
     num_results: int = config.SERPER_NUM_RESULTS,
+    hl: str = config.SERPER_HL,
 ) -> dict[str, Any] | None:
-    """Lookup Serper cache by `(q, gl, num)` without reusing mismatched `num=5` caches."""
-    structured = cache.get(make_serper_cache_key(keyword, gl=gl, num_results=num_results))
+    """Lookup Serper cache by `(q, gl, hl, num)` without reusing mismatched `num=5` caches."""
+    structured = cache.get(make_serper_cache_key(keyword, gl=gl, num_results=num_results, hl=hl))
     if isinstance(structured, dict):
         return structured
-    if gl.lower() == "us":
+    if gl.lower() == "us" and hl.lower() == "en":
         legacy_env = cache.get_envelope(keyword)
         if isinstance(legacy_env, dict):
             legacy_resp = legacy_env.get("response")
@@ -293,9 +295,10 @@ def fetch_serper_serp(
     session: requests.Session | None = None,
     gl: str = config.SERPER_GL,
     num_results: int = config.SERPER_NUM_RESULTS,
+    hl: str = config.SERPER_HL,
 ) -> tuple[dict[str, Any], bool]:
-    """Fetch SERP from Serper.dev using country- and result-count-aware MD5 cache."""
-    cached = get_cached_serp(keyword, cache=cache, gl=gl, num_results=num_results)
+    """Fetch SERP from Serper.dev using country-, language-, and result-count-aware cache."""
+    cached = get_cached_serp(keyword, cache=cache, gl=gl, num_results=num_results, hl=hl)
     if cached is not None:
         return cached, True
 
@@ -313,6 +316,7 @@ def fetch_serper_serp(
     payload = {
         "q": keyword,
         "gl": gl,
+        "hl": hl,
         "num": num_results,
     }
     response = http.post(
@@ -324,9 +328,9 @@ def fetch_serper_serp(
     response.raise_for_status()
     data = response.json()
     cache.set(
-        make_serper_cache_key(keyword, gl=gl, num_results=num_results),
+        make_serper_cache_key(keyword, gl=gl, num_results=num_results, hl=hl),
         data,
-        metadata={"endpoint": config.SERPER_URL, "gl": gl, "num": num_results},
+        metadata={"endpoint": config.SERPER_URL, "gl": gl, "hl": hl, "num": num_results},
     )
     return data, False
 
@@ -810,6 +814,8 @@ def run_serp_audit(
     session: requests.Session | None = None,
     genai_client_factory: Callable[[str], Any] = default_genai_client_factory,
     gemini_delay_sec: float = config.GEMINI_DELAY_SEC,
+    gl: str = config.SERPER_GL,
+    hl: str = config.SERPER_HL,
 ) -> dict[str, Any]:
     """Run Stage 3 Serper fetch, relatedSearches extraction, and Gemini v4 audit.
 
@@ -852,6 +858,8 @@ def run_serp_audit(
                 cache=serper_cache,
                 serper_api_key=serper_api_key,
                 session=http,
+                gl=gl,
+                hl=hl,
             )
             if serper_cached:
                 serper_cache_hits += 1
@@ -950,6 +958,9 @@ def run_serp_audit(
         gemini_cache_hits=gemini_cache_hits,
         gemini_calls=gemini_calls,
     )
+    final_payload["gl"] = gl
+    final_payload["hl"] = hl
+    atomic_write_json(out_file, final_payload)
     if final_payload.get("answer_box_warning"):
         warn_msg = (
             f"Zero answer boxes found across {len(new_opportunities)} audited SERPs; "

@@ -222,15 +222,21 @@ PRE_SERP_BLOCKLIST_PATTERNS: list[str] = [
 ]
 
 AUTOCOMPLETE_URL = "https://google.com/complete/search"
-AUTOCOMPLETE_GL = "us"
-AUTOCOMPLETE_HL = "en"
+DEFAULT_COUNTRY = os.getenv("SEO_COUNTRY", "us").strip().lower() or "us"
+DEFAULT_LANGUAGE = os.getenv("SEO_LANGUAGE", "en").strip().lower() or "en"
+AUTOCOMPLETE_GL = DEFAULT_COUNTRY
+AUTOCOMPLETE_HL = DEFAULT_LANGUAGE
 AUTOCOMPLETE_TIMEOUT_SEC = 10
 AUTOCOMPLETE_DELAY_SEC = 0.5
 
 # Stage 2: Google Trends demand & 52w-vs-52w trend filtering
 TRENDS_TIMEFRAME = "today 5-y"
-TRENDS_GEO = "US"
-TRENDS_HL = "en-US"
+TRENDS_GEO = DEFAULT_COUNTRY.upper()
+TRENDS_HL = (
+    DEFAULT_LANGUAGE
+    if "-" in DEFAULT_LANGUAGE
+    else f"{DEFAULT_LANGUAGE}-{DEFAULT_COUNTRY.upper()}"
+)
 TRENDS_TZ = 360
 TRENDS_BATCH_SIZE = 4
 DEFAULT_TRENDS_BENCHMARK = "regex tester"
@@ -258,7 +264,8 @@ TREND_SLOPE_CHANGE_THRESHOLD = 0.20
 
 # Stage 3: Serper.dev + Gemini SERP audit
 SERPER_URL = "https://google.serper.dev/search"
-SERPER_GL = "us"
+SERPER_GL = DEFAULT_COUNTRY
+SERPER_HL = DEFAULT_LANGUAGE
 SERPER_NUM_RESULTS = 10
 SERPER_TIMEOUT_SEC = 15
 MAX_SERP_CANDIDATES_PER_INDUSTRY = 25
@@ -611,6 +618,24 @@ def classify_cpc_value_tier(cpc: float | None) -> str:
     if val >= 1.0:
         return f"CPC ${val:.2f} (Medium)"
     return f"CPC ${val:.2f} (Low)"
+
+
+def resolve_locale(
+    country: str | None = None,
+    language: str | None = None,
+) -> dict[str, str]:
+    """Resolve country (`gl`) and language (`hl`) codes across Autocomplete, Trends, and Serper."""
+    gl = (country if country is not None else DEFAULT_COUNTRY).strip().lower() or "us"
+    hl_raw = (language if language is not None else DEFAULT_LANGUAGE).strip().lower() or "en"
+    hl = hl_raw.split("-")[0]
+    trends_geo = gl.upper()
+    trends_hl = hl_raw if "-" in hl_raw else f"{hl}-{trends_geo}"
+    return {
+        "gl": gl,
+        "hl": hl,
+        "trends_geo": trends_geo,
+        "trends_hl": trends_hl,
+    }
 
 
 def get_selected_industries(industry: str = "all") -> list[str]:

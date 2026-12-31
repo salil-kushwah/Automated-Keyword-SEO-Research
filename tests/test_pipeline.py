@@ -3584,6 +3584,48 @@ def test_step3_candidate_selection_mixes_high_medium_and_long_tail_demand() -> N
     assert min(demands) <= 10.0
 
 
+def test_empty_seeds_reported_and_locale_configurable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Item 15: Report seeds that return nothing and support configurable country/language (default us/en)."""
+    assert config.resolve_locale() == {"gl": "us", "hl": "en", "trends_geo": "US", "trends_hl": "en-US"}
+    assert config.resolve_locale("gb", "en") == {"gl": "gb", "hl": "en", "trends_geo": "GB", "trends_hl": "en-GB"}
+    assert config.resolve_locale("de", "de") == {"gl": "de", "hl": "de", "trends_geo": "DE", "trends_hl": "de-DE"}
+
+    mock_session = MagicMock()
+    mock_session.get.side_effect = [
+        MagicMock(text='<toplevel><CompleteSuggestion><suggestion data="good tool online"/></CompleteSuggestion></toplevel>'),
+        MagicMock(text="<toplevel/>"),
+    ]
+    res = run_harvest(
+        output_path=tmp_path / "1_raw.json",
+        cache_dir=tmp_path / "cache",
+        industry="dev_ai",
+        seeds=["good tool", "dead seed"],
+        modifiers=["online"],
+        session=mock_session,
+        delay_sec=0.0,
+        gl="gb",
+        hl="en",
+    )
+    assert res["gl"] == "gb"
+    assert res["hl"] == "en"
+    assert res["empty_seed_count"] == 1
+    assert res["empty_seeds"][0]["seed"] == "dead seed"
+    assert res["empty_seeds"][0]["reason"] == "no_suggestions"
+    assert mock_session.get.call_args_list[0].kwargs["params"]["gl"] == "gb"
+    assert mock_session.get.call_args_list[0].kwargs["params"]["hl"] == "en"
+
+    # CLI flags --country / --language pass locale across dry-run & Serper requests.
+    with (
+        patch("requests.Session.get", side_effect=AssertionError("No GET")),
+        patch("requests.Session.post", side_effect=AssertionError("No POST")),
+    ):
+        rc = cli.main(["--step", "1", "--country", "ca", "--language", "fr", "--dry-run"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "locale=ca/fr" in captured.out
+
+
+
 
 
 

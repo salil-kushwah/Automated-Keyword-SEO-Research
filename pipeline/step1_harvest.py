@@ -167,17 +167,26 @@ def _record_suggestions(
     blocked_seen: set[str],
     seed_top_hits: dict[tuple[str, str], list[str]],
     hop: int,
+    raw_hits_per_seed: dict[tuple[str, str], int] | None = None,
+    kept_hits_per_seed: dict[tuple[str, str], int] | None = None,
 ) -> None:
     """Filter suggestions with pre-SERP blocklist + stale-year check and merge into `dedup`."""
     query = item["query"]
     industry = item["industry"]
     seed = item["seed"]
     modifier = item["modifier"]
+    seed_key = (industry, seed)
+
+    if raw_hits_per_seed is not None:
+        raw_hits_per_seed[seed_key] += len(suggestions)
 
     for suggestion in suggestions:
         if matches_blocklist(suggestion) or has_stale_year(suggestion):
             blocked_seen.add(suggestion)
             continue
+
+        if kept_hits_per_seed is not None:
+            kept_hits_per_seed[seed_key] += 1
 
         if suggestion not in dedup:
             dedup[suggestion] = {
@@ -190,7 +199,7 @@ def _record_suggestions(
                 "source_queries": [query],
             }
             if hop == 1:
-                seed_top_hits[(industry, seed)].append(suggestion)
+                seed_top_hits[seed_key].append(suggestion)
         elif query not in dedup[suggestion]["source_queries"]:
             dedup[suggestion]["source_queries"].append(query)
 
@@ -236,8 +245,10 @@ def run_harvest(
     modifiers: list[str] | None = None,
     session: requests.Session | None = None,
     delay_sec: float = config.AUTOCOMPLETE_DELAY_SEC,
+    gl: str = config.AUTOCOMPLETE_GL,
+    hl: str = config.AUTOCOMPLETE_HL,
 ) -> dict[str, Any]:
-    """Run Stage 1 harvesting, preserving non-selected industries on partial runs."""
+    """Run Stage 1 harvesting, reporting seeds that returned nothing and honoring locale."""
     out_file = Path(output_path or config.RAW_KEYWORDS_PATH)
     cache = DiskCache(Path(cache_dir or config.CACHE_DIR), namespace="autocomplete")
     seed_queries = build_seed_queries(industry=industry, seeds=seeds, modifiers=modifiers)
@@ -247,17 +258,27 @@ def run_harvest(
     blocked_seen: set[str] = set()
     seed_top_hits: dict[tuple[str, str], list[str]] = defaultdict(list)
     executed_queries: set[tuple[str, str]] = set()
+    raw_hits_per_seed: dict[tuple[str, str], int] = defaultdict(int)
+    kept_hits_per_seed: dict[tuple[str, str], int] = defaultdict(int)
+    ordered_seeds: list[tuple[str, str]] = []
+    seen_seed_keys: set[tuple[str, str]] = set()
     cache_hits = 0
     network_calls = 0
 
     for item in seed_queries:
         query = item["query"]
+        skey = (item["industry"], item["seed"])
+        if skey not in seen_seed_keys:
+            seen_seed_keys.add(skey)
+            ordered_seeds.append(skey)
         executed_queries.add((item["industry"], query))
         suggestions, from_cache = fetch_autocomplete_suggestions(
             query=query,
             cache=cache,
             session=http,
             delay_sec=delay_sec,
+            gl=gl,
+            hl=hl,
         )
         if from_cache:
             cache_hits += 1
@@ -271,6 +292,8 @@ def run_harvest(
             blocked_seen=blocked_seen,
             seed_top_hits=seed_top_hits,
             hop=1,
+            raw_hits_per_seed=raw_hits_per_seed,
+            kept_hits_per_seed=kept_hits_per_seed,
         )
 
     deep_queries_executed = 0
@@ -286,6 +309,8 @@ def run_harvest(
                 cache=cache,
                 session=http,
                 delay_sec=delay_sec,
+                gl=gl,
+                hl=hl,
             )
             if from_cache:
                 cache_hits += 1
@@ -298,7 +323,21 @@ def run_harvest(
                 blocked_seen=blocked_seen,
                 seed_top_hits=seed_top_hits,
                 hop=2,
+                raw_hits_per_seed=raw_hits_per_seed,
+                kept_hits_per_seed=kept_hits_per_seed,
             )
+
+    empty_seeds = [
+        {
+            "industry": ind_key,
+            "seed": seed_val,
+            "raw_suggestions": raw_hits_per_seed[(ind_key, seed_val)],
+            "kept_keywords": kept_hits_per_seed[(ind_key, seed_val)],
+            "reason": "no_suggestions" if raw_hits_per_seed[(ind_key, seed_val)] == 0 else "all_filtered",
+        }
+        for ind_key, seed_val in ordered_seeds
+        if kept_hits_per_seed[(ind_key, seed_val)] == 0
+    ]
 
     new_keywords = list(dedup.values())
     merged_keywords = merge_industry_records(
@@ -317,12 +356,16 @@ def run_harvest(
         "schema_version": config.DATA_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "industry_filter": industry,
+        "gl": gl,
+        "hl": hl,
         "deep_mode": deep,
         "total_seed_queries": len(seed_queries),
         "deep_queries_executed": deep_queries_executed,
         "cache_hits": cache_hits,
         "network_calls": network_calls,
         "junk_filtered_count": len(blocked_seen),
+        "empty_seed_count": len(empty_seeds),
+        "empty_seeds": empty_seeds,
         "total_unique_keywords": len(keywords),
         "industries_summary": dict(sorted(by_industry.items())),
         "keywords": keywords,
