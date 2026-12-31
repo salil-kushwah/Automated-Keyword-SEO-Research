@@ -14,7 +14,7 @@ from pytrends.exceptions import TooManyRequestsError
 
 import config
 import main as cli
-from pipeline.step1_harvest import parse_autocomplete_xml, run_harvest
+from pipeline.step1_harvest import get_cached_autocomplete, parse_autocomplete_xml, run_harvest
 from pipeline.step2_trends import (
     analyze_interest_series,
     chunk_keywords,
@@ -22,8 +22,13 @@ from pipeline.step2_trends import (
     run_trends_filter,
 )
 from pipeline.step3_serp_audit import (
+    SERP_AUDIT_PROMPT_VERSION,
     SerpAuditResult,
+    SerpResultClassification,
+    audit_serp_with_gemini,
+    compute_competition_score,
     extract_serp_summary,
+    get_cached_serp,
     run_serp_audit,
 )
 from pipeline.step3b_sitemap_miner import (
@@ -34,15 +39,21 @@ from pipeline.step3b_sitemap_miner import (
     slug_url_to_keyword,
 )
 from pipeline.step4_cluster_export import (
+    BLUEPRINT_PROMPT_VERSION,
     BlueprintToolPlan,
+    BlueprintValidationError,
     NicheCluster,
     SiteBlueprint,
+    build_blueprint_prompt,
     compute_composite_score,
+    generate_site_blueprint,
+    merge_duplicate_opportunities,
     rank_opportunities_dataframe,
     run_cluster_and_export,
+    validate_blueprint_tools,
 )
 from utils.cache import DiskCache
-from utils.filters import is_skipped_domain, matches_blocklist
+from utils.filters import canonicalize_for_dedup, has_stale_year, is_skipped_domain, matches_blocklist
 from utils.llm import generate_structured_json
 
 
@@ -180,17 +191,54 @@ def test_step1_harvest_deduplicates_caches_and_rate_limits(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
+def _make_v3_audit(
+    keyword: str,
+    *,
+    verdict: str = "BUILD",
+    has_clear_tool_intent: bool = True,
+    is_navigational: bool = False,
+    google_widget_blocks_clicks: bool = False,
+    answered_by_one_line_fact: bool = False,
+    categories: list[str] | None = None,
+    execution_type: str = "Client-Side",
+) -> SerpAuditResult:
+    cats = categories or (["forum", "article", "other"] if verdict == "BUILD" else ["big_site_tool", "official_page"])
+    classifications = [
+        SerpResultClassification(position=i + 1, domain=f"site{i + 1}.com", category=cat)
+        for i, cat in enumerate(cats)
+    ]
+    return SerpAuditResult(
+        keyword=keyword,
+        has_clear_tool_intent=has_clear_tool_intent,
+        is_navigational=is_navigational,
+        google_widget_blocks_clicks=google_widget_blocks_clicks,
+        answered_by_one_line_fact=answered_by_one_line_fact,
+        result_classifications=classifications,
+        weakness_reasons=["Reddit thread in top 5"] if verdict == "BUILD" else ["Dedicated tools rank"],
+        execution_type=execution_type,
+        verdict=verdict,
+    )
+
+
 def test_analyze_interest_series_trends() -> None:
-    growing = analyze_interest_series([10, 15, 20, 30, 40, 50])
-    stable = analyze_interest_series([40, 41, 39, 40, 41, 40])
-    declining = analyze_interest_series([60, 50, 40, 30, 20, 10])
-    dead = analyze_interest_series([0, 0, 0, 0])
+    # 52w vs 52w (>=20% threshold, >=26 non-zero weeks out of 104)
+    growing = analyze_interest_series([10] * 52 + [20] * 52)
+    stable = analyze_interest_series([40] * 52 + [42] * 52)  # +5% -> stable
+    declining = analyze_interest_series([60] * 52 + [30] * 52)  # -50% -> declining
+    sparse = analyze_interest_series([0] * 90 + [50] * 14)      # <26 non-zero -> unknown
+    short = analyze_interest_series([10, 20, 30, 40])           # <104 weeks -> unknown
+    dead = analyze_interest_series([0] * 104)
+    legacy_with_partial = analyze_interest_series([10] * 157 + [20] * 52 + [20] * 52 + [0], complete_weeks_only=False)
 
     assert growing["trend_slope"] == "growing"
-    assert growing["avg_interest"] == 27.5
+    assert growing["avg_interest"] == 15.0
     assert stable["trend_slope"] == "stable"
     assert declining["trend_slope"] == "declining"
+    assert sparse["trend_slope"] == "unknown"
+    assert short["trend_slope"] == "unknown"
     assert dead["avg_interest"] == 0.0
+    assert dead["trend_slope"] == "unknown"
+    assert legacy_with_partial["trend_slope"] == "stable"
 
 
 def test_chunk_keywords_batches_of_four() -> None:
@@ -203,8 +251,8 @@ def test_chunk_keywords_batches_of_four() -> None:
 def test_compute_normalized_interest_benchmark_scaling() -> None:
     assert compute_normalized_interest(25.0, 50.0) == 25.0
     assert compute_normalized_interest(50.0, 50.0) == 50.0
-    assert compute_normalized_interest(120.0, 20.0) == 100.0  # capped at 100.0
-    assert compute_normalized_interest(14.5, 0.0) == 14.5     # zero-benchmark fallback
+    assert compute_normalized_interest(120.0, 20.0) == 300.0  # uncapped (Item 4)
+    assert compute_normalized_interest(14.5, 0.0) is None     # unknown on zero benchmark (Item 5)
 
 
 def test_step2_trends_filters_dead_and_resumes_after_429(tmp_path: Path) -> None:
@@ -222,26 +270,27 @@ def test_step2_trends_filters_dead_and_resumes_after_429(tmp_path: Path) -> None
     ]
     raw_path.write_text(json.dumps({"keywords": raw_keywords}), encoding="utf-8")
 
-    dates = pd.date_range("2022-01-01", periods=6, freq="YS")
+    # 105 weeks (104 complete + 1 partial) so 52w vs 52w evaluates cleanly.
+    dates = pd.date_range("2024-01-01", periods=105, freq="W")
     df_batch_1 = pd.DataFrame(
         {
-            "json formatter offline": [20, 25, 30, 35, 40, 45],
-            "dead zero tool": [0, 0, 0, 0, 0, 0],
-            "regex tester live": [50, 50, 51, 49, 50, 50],
-            "ssl expiry checker": [30, 28, 25, 22, 18, 15],
-            "regex tester": [20, 20, 20, 20, 20, 20],
-            "isPartial": [False] * 5 + [True],
+            "json formatter offline": [20] * 52 + [40] * 52 + [99],
+            "dead zero tool": [0] * 105,
+            "regex tester live": [50] * 105,
+            "ssl expiry checker": [30] * 52 + [15] * 52 + [0],
+            "regex tester": [20] * 105,
+            "isPartial": [False] * 104 + [True],
         },
         index=dates,
     )
     df_batch_2 = pd.DataFrame(
         {
-            "dns propagation bulk": [15, 16, 17, 18, 19, 20],
-            "stripe fee calculator": [35, 40, 45, 50, 55, 60],
-            "regex tester": [20, 20, 20, 20, 20, 20],
-            "isPartial": [False] * 6,
+            "dns propagation bulk": [15] * 52 + [20] * 52,
+            "stripe fee calculator": [35] * 52 + [60] * 52,
+            "regex tester": [20] * 104,
+            "isPartial": [False] * 104,
         },
-        index=dates,
+        index=dates[:104],
     )
 
     mock_client = MagicMock()
@@ -265,11 +314,9 @@ def test_step2_trends_filters_dead_and_resumes_after_429(tmp_path: Path) -> None
     assert partial_res["completed_batches"] == 1
     assert partial_res["total_batches"] == 2
     assert partial_res["surviving_count"] == 3  # dead zero tool filtered out
-    # Verify benchmark was passed to build_payload and normalized_interest stored
     first_kw_list = mock_client.build_payload.call_args_list[0].kwargs["kw_list"]
     assert config.DEFAULT_TRENDS_BENCHMARK in first_kw_list
     assert len(first_kw_list) == 5
-    # Verify exponential backoff sleeps (2.0 before call + 4.0 + 8.0 backoff)
     sleep_args = [call.args[0] for call in mock_sleep.call_args_list]
     assert 2.0 in sleep_args
     assert 4.0 in sleep_args
@@ -296,9 +343,10 @@ def test_step2_trends_filters_dead_and_resumes_after_429(tmp_path: Path) -> None
     assert resumed["network_calls"] == 1
     assert resumed["surviving_count"] == 5
     stripe_rec = next(c for c in resumed["candidates"] if c["keyword"] == "stripe fee calculator")
-    # stripe avg = 47.5, benchmark avg = 20.0 -> min(100, round((47.5/20.0)*50, 2)) = 100.0
+    # stripe avg = 47.5, benchmark avg = 20.0 -> uncapped round((47.5/20.0)*50, 2) = 118.75
     assert stripe_rec["avg_interest"] == 47.5
-    assert stripe_rec["normalized_interest"] == 100.0
+    assert stripe_rec["normalized_interest"] == 118.75
+    assert stripe_rec["trend_slope"] == "growing"
     mock_sleep_2.assert_called_once_with(2.0)
 
 
@@ -314,25 +362,23 @@ def test_step2_trends_rescues_masked_keywords(tmp_path: Path) -> None:
     ]
     raw_path.write_text(json.dumps({"keywords": raw_keywords}), encoding="utf-8")
 
-    dates = pd.date_range("2022-01-01", periods=6, freq="YS")
-    # Pass 1: mega head term hits 100 and compresses niche tools to 0.
+    dates = pd.date_range("2024-01-01", periods=104, freq="W")
     df_pass_1 = pd.DataFrame(
         {
-            "pdf converter": [80, 85, 90, 95, 100, 100],
-            "stripe fee calculator": [0, 0, 0, 0, 0, 0],
-            "bulk ssl expiry checker": [0, 0, 0, 0, 0, 0],
-            "regex tester": [10, 10, 10, 10, 10, 10],
-            "isPartial": [False] * 6,
+            "pdf converter": [80] * 52 + [100] * 52,
+            "stripe fee calculator": [0] * 104,
+            "bulk ssl expiry checker": [0] * 104,
+            "regex tester": [10] * 104,
+            "isPartial": [False] * 104,
         },
         index=dates,
     )
-    # Rescue pass: without "pdf converter", the niche tools show real demand.
     df_rescue = pd.DataFrame(
         {
-            "stripe fee calculator": [20, 25, 30, 35, 40, 50],
-            "bulk ssl expiry checker": [10, 12, 15, 18, 20, 25],
-            "regex tester": [20, 20, 20, 20, 20, 20],
-            "isPartial": [False] * 6,
+            "stripe fee calculator": [20] * 52 + [50] * 52,
+            "bulk ssl expiry checker": [10] * 52 + [25] * 52,
+            "regex tester": [20] * 104,
+            "isPartial": [False] * 104,
         },
         index=dates,
     )
@@ -364,7 +410,7 @@ def test_step2_trends_rescues_masked_keywords(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_extract_serp_summary_extracts_top5_and_widgets() -> None:
+def test_extract_serp_summary_extracts_top10_and_widgets() -> None:
     raw = {
         "answerBox": {"title": "Calculator", "answer": "42"},
         "knowledgeGraph": {"title": "JSON", "type": "File format"},
@@ -375,14 +421,15 @@ def test_extract_serp_summary_extracts_top5_and_widgets() -> None:
                 "link": f"https://example{i}.com/tool",
                 "snippet": f"Snippet {i}",
             }
-            for i in range(1, 8)
+            for i in range(1, 13)
         ],
     }
     summary = extract_serp_summary(raw)
     assert summary["has_answer_box"] is True
     assert summary["has_knowledge_graph"] is True
-    assert len(summary["organic_results"]) == 5
+    assert len(summary["organic_results"]) == 10
     assert summary["organic_results"][0]["domain"] == "example1.com"
+    assert len(extract_serp_summary(raw, max_results=5)["organic_results"]) == 5
 
 
 def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> None:
@@ -412,18 +459,8 @@ def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> No
     mock_session.post.return_value = serper_resp
 
     def fake_generate_content(*, model, contents, config):
-        # Extract target keyword from prompt so each item returns a valid SerpAuditResult.
         kw = contents.split("Target keyword: ")[1].splitlines()[0].strip()
-        audit = SerpAuditResult(
-            keyword=kw,
-            has_clear_tool_intent=True,
-            google_widget_blocks_clicks=False,
-            weak_serp_score=9 if "stripe" in kw else 8,
-            weakness_reasons=["Reddit thread in top 5"],
-            estimated_rpm_tier="High" if "stripe" in kw else "Medium",
-            execution_type="Client-Side",
-            verdict="BUILD",
-        )
+        audit = _make_v3_audit(kw, verdict="BUILD")
         return SimpleNamespace(parsed=audit, text=audit.model_dump_json())
 
     mock_genai = MagicMock()
@@ -493,24 +530,21 @@ def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> No
     mock_session.post.assert_not_called()
 
 
-def test_step3_prompt_v2_and_tool_intent_guardrail(tmp_path: Path) -> None:
-    from pipeline.step3_serp_audit import SERP_AUDIT_PROMPT_VERSION, audit_serp_with_gemini, build_serp_audit_prompt
+def test_step3_prompt_v4_and_tool_intent_guardrail(tmp_path: Path) -> None:
+    from pipeline.step3_serp_audit import build_serp_audit_prompt
 
-    assert SERP_AUDIT_PROMPT_VERSION == "v2"
+    assert SERP_AUDIT_PROMPT_VERSION == "v4"
     prompt = build_serp_audit_prompt("ssl tax rate", {"organic_results": []})
     assert "has_clear_tool_intent=false" in prompt
-    assert "ssl tax rate" in prompt
+    assert "is_navigational=true" in prompt
+    assert "answered_by_one_line_fact=true" in prompt
+    assert "big_site_tool" in prompt
+    assert "small_site_tool" in prompt
+    assert "stripe fee calculator" in prompt
 
     # Even if a mocked LLM returns verdict="BUILD" with has_clear_tool_intent=False, guardrail forces SKIP.
-    inconsistent_audit = SerpAuditResult(
-        keyword="ssl tax rate",
-        has_clear_tool_intent=False,
-        google_widget_blocks_clicks=False,
-        weak_serp_score=8,
-        weakness_reasons=["Government tax authority homonym"],
-        estimated_rpm_tier="High",
-        execution_type="Client-Side",
-        verdict="BUILD",
+    inconsistent_audit = _make_v3_audit(
+        "ssl tax rate", verdict="BUILD", has_clear_tool_intent=False
     )
     mock_client = MagicMock()
     mock_client.models.generate_content.return_value = SimpleNamespace(
@@ -530,16 +564,7 @@ def test_step3_prompt_v2_and_tool_intent_guardrail(tmp_path: Path) -> None:
 
 
 def test_llm_daily_quota_fallback_model() -> None:
-    expected = SerpAuditResult(
-        keyword="jwt decoder",
-        has_clear_tool_intent=True,
-        google_widget_blocks_clicks=False,
-        weak_serp_score=8,
-        weakness_reasons=["Forum thread"],
-        estimated_rpm_tier="High",
-        execution_type="Client-Side",
-        verdict="BUILD",
-    )
+    expected = _make_v3_audit("jwt decoder", verdict="BUILD")
     mock_client = MagicMock()
     rpd_err = RuntimeError("429 RESOURCE_EXHAUSTED GenerateRequestsPerDayPerProjectPerModel-FreeTier")
     mock_client.models.generate_content.side_effect = [
@@ -565,16 +590,7 @@ def test_llm_daily_quota_fallback_model() -> None:
 
 
 def test_llm_retry_on_429_exponential_backoff() -> None:
-    expected = SerpAuditResult(
-        keyword="jwt decoder",
-        has_clear_tool_intent=True,
-        google_widget_blocks_clicks=False,
-        weak_serp_score=8,
-        weakness_reasons=["Forum thread"],
-        estimated_rpm_tier="High",
-        execution_type="Client-Side",
-        verdict="BUILD",
-    )
+    expected = _make_v3_audit("jwt decoder", verdict="BUILD")
     mock_client = MagicMock()
     err_429 = RuntimeError("429 RESOURCE_EXHAUSTED")
     mock_client.models.generate_content.side_effect = [
@@ -626,6 +642,9 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
     opportunities = [
         {
             "keyword": "widget blocked calc",
+            "industry": "dev_ai",
+            "normalized_interest": 80.0,
+            "cross_industry_interest": 80.0,
             "avg_interest": 80.0,
             "peak_interest": 100.0,
             "trend_slope": "stable",
@@ -635,18 +654,13 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
             "top_domains": ["google.com"],
             "seed": "calc",
             "modifier": "calculator",
-            "audit": {
-                "keyword": "widget blocked calc",
-                "google_widget_blocks_clicks": True,
-                "weak_serp_score": 4,
-                "weakness_reasons": ["Google AnswerBox solves directly"],
-                "estimated_rpm_tier": "Low",
-                "execution_type": "Client-Side",
-                "verdict": "SKIP",
-            },
+            "audit": _make_v3_audit("widget blocked calc", verdict="SKIP", google_widget_blocks_clicks=True).model_dump(),
         },
         {
             "keyword": "stripe fee calculator",
+            "industry": "fintech_freelance",
+            "normalized_interest": 50.0,
+            "cross_industry_interest": 50.0,
             "avg_interest": 50.0,
             "peak_interest": 65.0,
             "trend_slope": "growing",
@@ -656,18 +670,13 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
             "top_domains": ["reddit.com", "blog.example.com"],
             "seed": "stripe fee",
             "modifier": "calculator",
-            "audit": {
-                "keyword": "stripe fee calculator",
-                "google_widget_blocks_clicks": False,
-                "weak_serp_score": 9,
-                "weakness_reasons": ["Reddit thread in top 5", "Outdated blog post"],
-                "estimated_rpm_tier": "High",
-                "execution_type": "Client-Side",
-                "verdict": "BUILD",
-            },
+            "audit": _make_v3_audit("stripe fee calculator", verdict="BUILD", categories=["forum", "article", "article"]).model_dump(),
         },
         {
             "keyword": "bulk dns checker",
+            "industry": "infra_dns",
+            "normalized_interest": 30.0,
+            "cross_industry_interest": 30.0,
             "avg_interest": 30.0,
             "peak_interest": 40.0,
             "trend_slope": "stable",
@@ -677,38 +686,42 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
             "top_domains": ["forum.example.org"],
             "seed": "dns",
             "modifier": "bulk",
-            "audit": {
-                "keyword": "bulk dns checker",
-                "google_widget_blocks_clicks": False,
-                "weak_serp_score": 7,
-                "weakness_reasons": ["Forum thread in top 5"],
-                "estimated_rpm_tier": "Medium",
-                "execution_type": "Oracle-Backend",
-                "verdict": "BUILD",
-            },
+            "audit": _make_v3_audit("bulk dns checker", verdict="BUILD", categories=["article", "other"], execution_type="Oracle-Backend").model_dump(),
         },
     ]
     audited_path.write_text(json.dumps({"opportunities": opportunities}), encoding="utf-8")
 
     blueprint = SiteBlueprint(
         executive_summary="Focus first on client-side fintech calculators with weak SERPs.",
+        top_recommended_hub="Creator & SaaS Fee Calculators",
         clusters=[
             NicheCluster(
                 niche_name="Creator & SaaS Fee Calculators",
-                site_concept="Zero-bloat browser calculators for SaaS founders.",
+                site_concept="Ad-supported static calculators for SaaS founders.",
                 target_audience="Indie hackers and e-commerce sellers",
                 primary_rpm_tier="High",
-                monetization_strategy="B2B fintech affiliate links & Mediavine/Raptive display ads",
-                shared_architecture="Static Next.js / vanilla TS deployed on Cloudflare Pages",
-                internal_linking_strategy="Cross-link Stripe, PayPal, and tax fee calculators via sidebar",
+                monetization_strategy="Display ads & B2B fintech affiliate links",
+                shared_architecture="Static pre-rendered HTML per tool on Cloudflare Pages",
+                internal_linking_strategy="Cross-link Stripe and DNS tools via hub pages",
                 tools=[
                     BlueprintToolPlan(
                         keyword="stripe fee calculator",
-                        tool_name="Stripe Fee & Reverse Payout Calculator",
+                        tool_name="Stripe Fee Calculator",
+                        url_slug="/stripe-fee-calculator",
+                        page_title="Stripe Fee Calculator",
                         execution_type="Client-Side",
                         mvp_scope="Instant fee + reverse pass-through calculator",
-                        differentiator="Country-specific card rates without signups",
-                    )
+                        differentiator="Outperforms forum and blog results in SERP",
+                    ),
+                    BlueprintToolPlan(
+                        keyword="bulk dns checker",
+                        tool_name="Bulk DNS Checker",
+                        url_slug="/bulk-dns-checker",
+                        page_title="Bulk DNS Checker",
+                        execution_type="Oracle-Backend",
+                        mvp_scope="Parallel DNS lookup utility",
+                        differentiator="Cleaner standalone tool vs forum threads",
+                    ),
                 ],
             )
         ],
@@ -732,7 +745,7 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
     )
 
     assert res["total_ranked"] == 3
-    assert res["top_blueprint_count"] == 2  # SKIP row excluded from blueprint
+    assert res["top_blueprint_count"] == 2
     assert res["cluster_count"] == 1
     assert csv_path.exists()
     assert md_path.exists()
@@ -745,8 +758,9 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
     ]
     assert list(df["rank"]) == [1, 2, 3]
     assert "normalized_interest" in df.columns
+    assert "cross_industry_interest" in df.columns
+    assert "competition_score" in df.columns
 
-    # Verify prompt passed to Gemini only contains BUILD tools, not SKIP.
     prompt_arg = mock_genai.models.generate_content.call_args.kwargs["contents"]
     assert "stripe fee calculator" in prompt_arg
     assert "bulk dns checker" in prompt_arg
@@ -756,31 +770,34 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
     assert "Creator & SaaS Fee Calculators" in md_text
     assert "`stripe fee calculator`" in md_text
     assert "widget blocked calc" not in md_text
-    assert "No search volume or keyword difficulty metrics were fabricated" in md_text
+    assert "configured business assumption per industry" in md_text
 
 
 def test_step4_empty_build_df_and_rebalanced_weights(tmp_path: Path) -> None:
-    assert config.SCORE_WEIGHT_WEAK_SERP == 0.75
-    assert config.SCORE_WEIGHT_DEMAND == 0.10
-    assert config.GEMINI_DELAY_SEC == 4.0
+    assert config.COMPETITION_MAX_POINTS == 45.0
+    assert config.DEMAND_MAX_POINTS == 45.0
+    assert config.MIN_BUILD_INTEREST == 5.0
+    assert config.SERPER_NUM_RESULTS == 10
     assert config.MAX_SERP_CANDIDATES_PER_INDUSTRY == 25
     assert config.TOP_BLUEPRINT_COUNT == 30
     assert len(config.INDUSTRY_CONFIGS) == 9
-    assert config.INDUSTRY_CONFIGS["fintech_freelance"]["benchmark"] == "stripe fee calculator"
+    assert config.INDUSTRY_CONFIGS["fintech_freelance"]["benchmark"] == "paypal fee calculator"
+    assert config.INDUSTRY_CONFIGS["ecommerce_shipping"]["benchmark"] == "paypal fee calculator"
+    assert config.INDUSTRY_CONFIGS["audio_video"]["benchmark"] == "paypal fee calculator"
+    assert config.INDUSTRY_CONFIGS["fintech_freelance"]["rpm_tier"] == "High"
 
     score = compute_composite_score(
         {
-            "weak_serp_score": 8,
-            "normalized_interest": 40.0,
-            "avg_interest": 10.0,
+            "competition_score": 8.0,
+            "cross_industry_interest": 1000.0,
+            "normalized_interest": 1000.0,
             "trend_slope": "growing",
             "estimated_rpm_tier": "High",
-            "execution_type": "Client-Side",
-            "google_widget_blocks_clicks": False,
             "verdict": "BUILD",
-        }
+        },
+        build_demands=[25.0, 200.0, 1000.0],
     )
-    # 8*10*0.75 + 40*0.10 + 10 + 12 + 5 = 60 + 4 + 27 = 91.0
+    # 0.8*45 + 1.0*45 (top BUILD percentile, uncapped!) + 5 + 5 = 91.0
     assert score == 91.0
 
     audited_path = tmp_path / "3_audited_opportunities.json"
@@ -878,7 +895,7 @@ def test_cli_step_routing(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_pre_serp_blocklist_filtering(tmp_path: Path) -> None:
     assert matches_blocklist("stripe fee login") is True
     assert matches_blocklist("pdf not uploading to drive") is True
-    assert matches_blocklist("dmarc review 2026") is True
+    assert matches_blocklist("dmarc review online") is True
     assert matches_blocklist("prefix calculator") is False  # word boundary avoids matching 'fix'
     assert matches_blocklist("jwt token generator") is False
 
@@ -954,26 +971,34 @@ def test_step2_per_industry_benchmark_normalization(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    dates = pd.date_range("2022-01-01", periods=4, freq="YS")
+    dates = pd.date_range("2024-01-01", periods=104, freq="W")
+    df_anchor = pd.DataFrame(
+        {
+            "paypal fee calculator": [20] * 104,
+            "regex tester": [40] * 104,
+            "isPartial": [False] * 104,
+        },
+        index=dates,
+    )
     df_dev = pd.DataFrame(
         {
-            "jwt generator": [20, 20, 20, 20],
-            "regex tester": [40, 40, 40, 40],  # dev_ai benchmark
-            "isPartial": [False] * 4,
+            "jwt generator": [20] * 104,
+            "regex tester": [40] * 104,
+            "isPartial": [False] * 104,
         },
         index=dates,
     )
     df_fin = pd.DataFrame(
         {
-            "paypal fee check": [15, 15, 15, 15],
-            "stripe fee calculator": [30, 30, 30, 30],  # fintech_freelance benchmark
-            "isPartial": [False] * 4,
+            "paypal fee check": [15] * 104,
+            "paypal fee calculator": [30] * 104,
+            "isPartial": [False] * 104,
         },
         index=dates,
     )
 
     mock_client = MagicMock()
-    mock_client.interest_over_time.side_effect = [df_dev, df_fin]
+    mock_client.interest_over_time.side_effect = [df_anchor, df_dev, df_fin]
 
     with patch("pipeline.step2_trends.time.sleep"):
         res = run_trends_filter(
@@ -988,9 +1013,14 @@ def test_step2_per_industry_benchmark_normalization(tmp_path: Path) -> None:
     assert res["surviving_count"] == 2
     kw_lists = [call.kwargs["kw_list"] for call in mock_client.build_payload.call_args_list]
     assert ["jwt generator", "regex tester"] in kw_lists
-    assert ["paypal fee check", "stripe fee calculator"] in kw_lists
-    # Both equal 50% of their respective benchmarks -> normalized_interest = 25.0 each
-    assert all(c["normalized_interest"] == 25.0 for c in res["candidates"])
+    assert ["paypal fee check", "paypal fee calculator"] in kw_lists
+    # Within-industry normalized_interest == 25.0 each; fintech benchmark is 0.5x anchor -> cross=12.5
+    jwt_rec = next(c for c in res["candidates"] if c["keyword"] == "jwt generator")
+    paypal_rec = next(c for c in res["candidates"] if c["keyword"] == "paypal fee check")
+    assert jwt_rec["normalized_interest"] == 25.0
+    assert jwt_rec["cross_industry_interest"] == 25.0
+    assert paypal_rec["normalized_interest"] == 25.0
+    assert paypal_rec["cross_industry_interest"] == 12.5
 
 
 def test_step3_per_industry_cap_and_related_searches_extraction(tmp_path: Path) -> None:
@@ -1030,16 +1060,7 @@ def test_step3_per_industry_cap_and_related_searches_extraction(tmp_path: Path) 
     def fake_gen(*, model, contents, config):
         kw = contents.split("Target keyword: ")[1].splitlines()[0].strip()
         verdict = "BUILD" if kw == "dev tool 1" else "SKIP"
-        audit = SerpAuditResult(
-            keyword=kw,
-            has_clear_tool_intent=(verdict == "BUILD"),
-            google_widget_blocks_clicks=False,
-            weak_serp_score=8 if verdict == "BUILD" else 3,
-            weakness_reasons=["Weak SERP"],
-            estimated_rpm_tier="High",
-            execution_type="Client-Side",
-            verdict=verdict,
-        )
+        audit = _make_v3_audit(kw, verdict=verdict, has_clear_tool_intent=(verdict == "BUILD"))
         return SimpleNamespace(parsed=audit, text=audit.model_dump_json())
 
     mock_genai = MagicMock()
@@ -1217,4 +1238,880 @@ def test_cli_multi_industry_and_wave2_dry_run(tmp_path: Path, monkeypatch: pytes
         raw_path=config.RAW_KEYWORDS_PATH,
     )
     assert [x["keyword"] for x in loaded] == ["jwt secret generator", "dmarc record visualizer"]
+
+
+def test_single_industry_preserves_other_industries_across_steps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 1: Single-industry runs across Steps 1, 2, 3, 3b, 4 must preserve other industries."""
+    data_dir = tmp_path / "data"
+    cache_dir = data_dir / "cache"
+    out_dir = tmp_path / "output"
+    raw_path = data_dir / "1_raw_keywords.json"
+    trends_path = data_dir / "2_trend_filtered.json"
+    audited_path = data_dir / "3_audited_opportunities.json"
+    wave2_path = data_dir / "3b_wave2_related_keywords.json"
+    sitemap_path = data_dir / "3c_sitemap_keywords.json"
+    csv_path = out_dir / "winning_tools.csv"
+    md_path = out_dir / "site_blueprint.md"
+
+    # Pre-seed dev_ai records across Stage 1, 2, 3, 3b, 3c files.
+    data_dir.mkdir(parents=True, exist_ok=True)
+    raw_path.write_text(
+        json.dumps(
+            {
+                "keywords": [
+                    {"keyword": "jwt decoder online", "industry": "dev_ai", "seed": "jwt", "modifier": "online"},
+                    {"keyword": "old infra tool", "industry": "infra_dns", "seed": "dmarc", "modifier": "checker"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    trends_path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "keyword": "jwt decoder online",
+                        "industry": "dev_ai",
+                        "normalized_interest": 60.0,
+                        "cross_industry_interest": 60.0,
+                        "avg_interest": 30.0,
+                        "trend_slope": "stable",
+                    },
+                    {
+                        "keyword": "old infra tool",
+                        "industry": "infra_dns",
+                        "normalized_interest": 35.0,
+                        "cross_industry_interest": 35.0,
+                        "avg_interest": 17.5,
+                        "trend_slope": "stable",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    audited_path.write_text(
+        json.dumps(
+            {
+                "opportunities": [
+                    {
+                        "keyword": "jwt decoder online",
+                        "industry": "dev_ai",
+                        "normalized_interest": 60.0,
+                        "cross_industry_interest": 60.0,
+                        "avg_interest": 30.0,
+                        "trend_slope": "stable",
+                        "top_domains": ["jwtforum.example"],
+                        "top_urls": ["https://jwtforum.example/thread/1"],
+                        "audit": {
+                            "keyword": "jwt decoder online",
+                            "has_clear_tool_intent": True,
+                            "is_navigational": False,
+                            "google_widget_blocks_clicks": False,
+                            "answered_by_one_line_fact": False,
+                            "result_classifications": [{"position": 1, "domain": "jwtforum.example", "category": "forum"}],
+                            "weakness_reasons": ["Forum thread #1"],
+                            "execution_type": "Client-Side",
+                            "verdict": "BUILD",
+                            "competition_score": 10.0,
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    wave2_path.write_text(
+        json.dumps(
+            {
+                "keywords": [
+                    {"keyword": "jwt payload viewer", "industry": "dev_ai", "parent_keyword": "jwt decoder online", "source": "serper_related"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    sitemap_path.write_text(
+        json.dumps(
+            {
+                "keywords": [
+                    {"keyword": "jwt header inspector", "industry": "dev_ai", "source_domain": "jwtforum.example"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Step 1 for infra_dns only (1 seed x 1 modifier).
+    monkeypatch.setattr(
+        config,
+        "INDUSTRY_CONFIGS",
+        {
+            "dev_ai": {"benchmark": "regex tester", "rpm_tier": "High", "seeds": ["jwt"]},
+            "infra_dns": {"benchmark": "regex tester", "rpm_tier": "High", "seeds": ["dmarc"]},
+        },
+    )
+    monkeypatch.setattr(config, "INTENT_MODIFIERS", ["checker"])
+    ac_xml = '<toplevel><CompleteSuggestion><suggestion data="dmarc record checker"/></CompleteSuggestion></toplevel>'
+    ac_resp = MagicMock()
+    ac_resp.text = ac_xml
+    ac_resp.raise_for_status = MagicMock()
+    mock_session = MagicMock()
+    mock_session.get.return_value = ac_resp
+
+    run_harvest(
+        output_path=raw_path,
+        cache_dir=cache_dir,
+        industry="infra_dns",
+        session=mock_session,
+        delay_sec=0.0,
+    )
+    raw_kws = {r["keyword"]: r["industry"] for r in json.loads(raw_path.read_text(encoding="utf-8"))["keywords"]}
+    assert raw_kws == {"jwt decoder online": "dev_ai", "dmarc record checker": "infra_dns"}
+
+    # Step 2 for infra_dns only using custom TrendsProvider.
+    class _FixedProvider:
+        def fetch_interest_over_time(self, keywords, timeframe, geo):
+            return ({kw: [20.0] * 105 for kw in keywords}, False)
+
+    run_trends_filter(
+        input_path=raw_path,
+        output_path=trends_path,
+        cache_dir=cache_dir,
+        industry="infra_dns",
+        trends_provider=_FixedProvider(),
+        delay_sec=0.0,
+    )
+    trend_kws = {c["keyword"]: c["industry"] for c in json.loads(trends_path.read_text(encoding="utf-8"))["candidates"]}
+    assert trend_kws == {"jwt decoder online": "dev_ai", "dmarc record checker": "infra_dns"}
+
+    # Step 3 for infra_dns only (mock Serper + mock Gemini).
+    serp_payload = {
+        "organic": [{"position": 1, "title": "DMARC guide", "link": "https://dnsblog.example/dmarc", "snippet": "Blog"}],
+        "relatedSearches": [{"query": "dmarc tag validator"}],
+        "peopleAlsoAsk": [],
+    }
+    serp_resp = MagicMock()
+    serp_resp.json.return_value = serp_payload
+    serp_resp.raise_for_status = MagicMock()
+    mock_session.post.return_value = serp_resp
+
+    audit_obj = SerpAuditResult(
+        keyword="dmarc record checker",
+        has_clear_tool_intent=True,
+        is_navigational=False,
+        google_widget_blocks_clicks=False,
+        answered_by_one_line_fact=False,
+        result_classifications=[SerpResultClassification(position=1, domain="dnsblog.example", category="article")],
+        weakness_reasons=["Top result is a blog post"],
+        execution_type="Oracle-Backend",
+        verdict="BUILD",
+    )
+    fake_client = MagicMock()
+    fake_client.models.generate_content.side_effect = [
+        SimpleNamespace(parsed=audit_obj, text=""),
+    ]
+    run_serp_audit(
+        input_path=trends_path,
+        output_path=audited_path,
+        wave2_output_path=wave2_path,
+        cache_dir=cache_dir,
+        industry="infra_dns",
+        serper_api_key="test-serper",
+        gemini_api_key="test-gemini",
+        session=mock_session,
+        genai_client_factory=lambda _k: fake_client,
+        gemini_delay_sec=0.0,
+    )
+    audited_kws = {o["keyword"]: o["industry"] for o in json.loads(audited_path.read_text(encoding="utf-8"))["opportunities"]}
+    assert audited_kws == {"jwt decoder online": "dev_ai", "dmarc record checker": "infra_dns"}
+    w2_kws = {k["keyword"]: k["industry"] for k in json.loads(wave2_path.read_text(encoding="utf-8"))["keywords"]}
+    assert w2_kws == {"jwt payload viewer": "dev_ai", "dmarc tag validator": "infra_dns"}
+
+    # Step 3b for infra_dns only.
+    robots_resp = MagicMock(status_code=404, text="")
+    sm_resp = MagicMock(
+        status_code=200,
+        text='<urlset><url><loc>https://dnsblog.example/spf-syntax-checker</loc></url></urlset>',
+    )
+    sm_resp.raise_for_status = MagicMock()
+    sm_session = MagicMock()
+    sm_session.get.side_effect = [sm_resp, robots_resp]
+    run_sitemap_miner(
+        input_path=audited_path,
+        output_path=sitemap_path,
+        cache_dir=cache_dir,
+        industry="infra_dns",
+        session=sm_session,
+        delay_sec=0.0,
+    )
+    sm_kws = {k["keyword"]: k["industry"] for k in json.loads(sitemap_path.read_text(encoding="utf-8"))["keywords"]}
+    assert sm_kws == {"jwt header inspector": "dev_ai", "spf syntax checker": "infra_dns"}
+
+    # Step 4 with industry="infra_dns" generates an infra_dns blueprint while STILL keeping dev_ai in winning_tools.csv.
+    bp = SiteBlueprint(
+        executive_summary="DNS hub.",
+        top_recommended_hub="DNS Hub",
+        clusters=[
+            NicheCluster(
+                niche_name="DNS Utilities",
+                site_concept="Static tool hub",
+                target_audience="Sysadmins",
+                primary_rpm_tier="High",
+                monetization_strategy="Display ads",
+                shared_architecture="Static HTML per tool",
+                internal_linking_strategy="Cross links",
+                tools=[
+                    BlueprintToolPlan(
+                        keyword="dmarc record checker",
+                        tool_name="DMARC Checker",
+                        url_slug="/dmarc-checker",
+                        page_title="DMARC Checker",
+                        execution_type="Oracle-Backend",
+                        mvp_scope="Check DMARC",
+                        differentiator="Top result is a blog post",
+                    ),
+                ],
+            )
+        ],
+        recommended_build_order=["dmarc record checker"],
+    )
+    bp_client = MagicMock()
+    bp_client.models.generate_content.return_value = SimpleNamespace(parsed=bp, text="")
+    run_cluster_and_export(
+        input_path=audited_path,
+        csv_output_path=csv_path,
+        blueprint_output_path=md_path,
+        cache_dir=cache_dir,
+        industry="infra_dns",
+        gemini_api_key="test-gemini",
+        genai_client_factory=lambda _k: bp_client,
+    )
+    exported = pd.read_csv(csv_path)
+    assert set(exported["keyword"].tolist()) == {"jwt decoder online", "dmarc record checker"}
+
+
+def test_locale_cache_keys_and_legacy_us_fallback(tmp_path: Path) -> None:
+    """Fix 2 & Fix 12: Locale-aware Autocomplete & Serper cache keys keep legacy US readable."""
+    ac_cache = DiskCache(tmp_path / "cache", namespace="autocomplete")
+    ac_cache.set("json parser", '<toplevel><CompleteSuggestion><suggestion data="json parser online"/></CompleteSuggestion></toplevel>')
+    assert get_cached_autocomplete("json parser", ac_cache, gl="us", hl="en") == ["json parser online"]
+    assert get_cached_autocomplete("json parser", ac_cache, gl="gb", hl="en") is None
+
+    serp_cache = DiskCache(tmp_path / "cache", namespace="serper")
+    legacy_payload = {"organic": [{"position": 1, "link": "https://a.example/x"}]}
+    serp_cache.set("regex tool", legacy_payload)
+    # Must read legacy US cache regardless of SERPER_NUM_RESULTS=10 (key omits `num`).
+    assert get_cached_serp("regex tool", serp_cache, gl="us") == legacy_payload
+    assert get_cached_serp("regex tool", serp_cache, gl="ca") is None
+
+
+def test_low_demand_stale_year_and_industry_rpm_tier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fixes 3, 6, 8, 9-yr, 10, 16: cross-industry MIN_BUILD_INTEREST, UNKNOWN_DEMAND, injectable year, RPM tier."""
+    import utils.filters as filters_mod
+
+    injected_year = 2030
+    monkeypatch.setattr(filters_mod, "get_current_year", lambda: injected_year)
+    assert has_stale_year(f"tax calculator {injected_year - 1}") is True
+    assert has_stale_year(f"tax calculator {injected_year}") is False
+    assert has_stale_year(f"tax calculator {injected_year + 1}") is False
+    assert has_stale_year("tax calculator 2026", current_year=2027) is True
+    assert has_stale_year("tax calculator 2026", current_year=2026) is False
+
+    audited_path = tmp_path / "3_audited.json"
+    csv_path = tmp_path / "winning_tools.csv"
+    md_path = tmp_path / "site_blueprint.md"
+
+    def _opp(
+        kw: str,
+        ind: str,
+        norm: float | None,
+        cross: float | None,
+        demand_status: str = "measured",
+        extra_audit: dict | None = None,
+    ) -> dict:
+        audit = {
+            "keyword": kw,
+            "has_clear_tool_intent": True,
+            "is_navigational": False,
+            "google_widget_blocks_clicks": False,
+            "answered_by_one_line_fact": False,
+            "result_classifications": [{"position": 1, "domain": "forum.example", "category": "forum"}],
+            "weakness_reasons": ["Forum #1"],
+            "execution_type": "Client-Side",
+            "estimated_rpm_tier": "Low",  # overridden by industry config for known industries
+            "verdict": "BUILD",
+            "competition_score": 10.0,
+        }
+        if extra_audit:
+            audit.update(extra_audit)
+        return {
+            "keyword": kw,
+            "industry": ind,
+            "normalized_interest": norm,
+            "cross_industry_interest": cross,
+            "avg_interest": norm,
+            "demand_status": demand_status,
+            "trend_slope": "stable",
+            "top_domains": [f"{kw.replace(' ', '')}.example"],
+            "top_urls": [f"https://{kw.replace(' ', '')}.example/1"],
+            "audit": audit,
+        }
+
+    audited_path.write_text(
+        json.dumps(
+            {
+                "opportunities": [
+                    _opp("audio bitrate calc", "audio_video", 60.0, 55.0),
+                    # In-industry norm is high (80.0), but cross_industry_interest < 5 -> LOW_DEMAND!
+                    _opp("weak cross calc", "dev_ai", 80.0, 4.9),
+                    # Unmeasured / unreliable anchor -> UNKNOWN_DEMAND (not LOW_DEMAND)!
+                    _opp("unmeasured calc", "fintech_freelance", None, None, demand_status="unknown"),
+                    _opp(f"quarterly tax calculator {injected_year - 1}", "fintech_freelance", 80.0, 80.0),
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    bp = SiteBlueprint(
+        executive_summary="Only qualified BUILD tool included.",
+        top_recommended_hub="Audio Hub",
+        clusters=[
+            NicheCluster(
+                niche_name="Audio Tools",
+                site_concept="Static audio utilities",
+                target_audience="Podcasters",
+                primary_rpm_tier="Low",
+                monetization_strategy="Display ads",
+                shared_architecture="Static HTML pages",
+                internal_linking_strategy="Footer links",
+                tools=[
+                    BlueprintToolPlan(
+                        keyword="audio bitrate calc",
+                        tool_name="Audio Bitrate Calculator",
+                        url_slug="/audio-bitrate-calc",
+                        page_title="Audio Bitrate Calculator",
+                        execution_type="Client-Side",
+                        mvp_scope="Compute bitrate",
+                        differentiator="Forum #1",
+                    )
+                ],
+            )
+        ],
+        recommended_build_order=["audio bitrate calc"],
+    )
+    bp_client = MagicMock()
+    bp_client.models.generate_content.return_value = SimpleNamespace(parsed=bp, text="")
+
+    run_cluster_and_export(
+        input_path=audited_path,
+        csv_output_path=csv_path,
+        blueprint_output_path=md_path,
+        cache_dir=tmp_path / "cache",
+        gemini_api_key="test-key",
+        genai_client_factory=lambda _k: bp_client,
+    )
+
+    df = pd.read_csv(csv_path)
+    verdicts = dict(zip(df["keyword"], df["verdict"]))
+    rpms = dict(zip(df["keyword"], df["estimated_rpm_tier"]))
+    assert verdicts["audio bitrate calc"] == "BUILD"
+    assert verdicts["weak cross calc"] == "LOW_DEMAND"
+    assert verdicts["unmeasured calc"] == "UNKNOWN_DEMAND"
+    assert verdicts[f"quarterly tax calculator {injected_year - 1}"] == "SKIP"
+    # audio_video uses configured Low even though dev_ai uses High.
+    assert rpms["audio bitrate calc"] == "Low"
+    assert rpms["weak cross calc"] == "High"
+
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "audio bitrate calc" in md_text
+    assert "weak cross calc" not in md_text
+    assert "unmeasured calc" not in md_text
+    assert "configured business assumption per industry" in md_text
+    assert "not measured traffic or backlink difficulty" in md_text
+
+
+def test_zero_benchmark_requery_unknown_and_anchor_scaling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fixes 4, 5, 6: Uncapped >100 interest, zero-benchmark pair re-query -> unknown fallback, anchor scaling."""
+    monkeypatch.setattr(
+        config,
+        "INDUSTRY_CONFIGS",
+        {
+            "fintech_freelance": {"benchmark": "stripe fee calculator", "rpm_tier": "High", "seeds": ["upwork"]},
+        },
+    )
+    raw_path = tmp_path / "1_raw.json"
+    out_path = tmp_path / "2_trends.json"
+    raw_path.write_text(
+        json.dumps(
+            {
+                "keywords": [
+                    {"keyword": "mega popular calc", "industry": "fintech_freelance"},
+                    {"keyword": "orphaned query", "industry": "fintech_freelance"},
+                    {"keyword": "truly unknown pair", "industry": "fintech_freelance"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    calls: list[list[str]] = []
+
+    class _AnchorAndZeroBenchProvider:
+        def fetch_interest_over_time(self, keywords, timeframe, geo):
+            calls.append(list(keywords))
+            kw_set = set(keywords)
+            # 1) Anchor call: ["stripe fee calculator", "regex tester"] -> stripe benchmark is 2x anchor (100 vs 50).
+            if kw_set == {"stripe fee calculator", "regex tester"}:
+                return ({"stripe fee calculator": [100.0] * 105, "regex tester": [50.0] * 105}, False)
+            # 2) Initial 3-keyword batch: benchmark averages 0 while mega & truly unknown > 0.
+            if "mega popular calc" in kw_set and "truly unknown pair" in kw_set:
+                return (
+                    {
+                        "mega popular calc": [50.0] * 105,
+                        "orphaned query": [0.0] * 105,
+                        "truly unknown pair": [40.0] * 105,
+                        "stripe fee calculator": [0.0] * 105,
+                    },
+                    False,
+                )
+            # 3) Pair re-query for "mega popular calc": benchmark recovers (avg 10 vs 50 -> norm 250.0, uncapped!).
+            if kw_set == {"mega popular calc", "stripe fee calculator"}:
+                return (
+                    {"mega popular calc": [50.0] * 105, "stripe fee calculator": [10.0] * 105},
+                    False,
+                )
+            # 4) Pair re-query for "truly unknown pair": benchmark still 0 -> must become None ("unknown").
+            if kw_set == {"truly unknown pair", "stripe fee calculator"}:
+                return (
+                    {"truly unknown pair": [40.0] * 105, "stripe fee calculator": [0.0] * 105},
+                    False,
+                )
+            raise AssertionError(f"Unexpected Trends query: {keywords}")
+
+    res = run_trends_filter(
+        input_path=raw_path,
+        output_path=out_path,
+        cache_dir=tmp_path / "cache",
+        industry="fintech_freelance",
+        trends_provider=_AnchorAndZeroBenchProvider(),
+        delay_sec=0.0,
+    )
+    by_kw = {c["keyword"]: c for c in res["candidates"]}
+    assert by_kw["mega popular calc"]["normalized_interest"] == pytest.approx(250.0)
+    # Benchmark is 2.0x global anchor ("regex tester"), so cross_industry_interest == 250 * 2.0 == 500.0.
+    assert by_kw["mega popular calc"]["cross_industry_interest"] == pytest.approx(500.0)
+    assert by_kw["truly unknown pair"]["normalized_interest"] is None
+    assert by_kw["truly unknown pair"]["demand_status"] == "unknown"
+    assert "orphaned query" not in by_kw
+    assert len(calls) == 4
+
+
+def test_52w_trend_threshold_empty_trends_not_cached_and_custom_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fixes 7 & 8: 52w-vs-52w 20% rule, <26 non-zero unknown, empty Trends uncached, custom provider."""
+    monkeypatch.setattr(
+        config,
+        "INDUSTRY_CONFIGS",
+        {"dev_ai": {"benchmark": "regex tester", "rpm_tier": "High", "seeds": ["jwt"]}},
+    )
+    # 52w-vs-52w: +15% stays "stable", +25% becomes "growing", <26 non-zero becomes "unknown".
+    series_15pct = [20.0] * 52 + [23.0] * 52
+    assert analyze_interest_series(series_15pct)["trend_slope"] == "stable"
+    series_25pct = [20.0] * 52 + [25.0] * 52
+    assert analyze_interest_series(series_25pct)["trend_slope"] == "growing"
+    series_sparse = [0.0] * 90 + [15.0] * 14
+    assert analyze_interest_series(series_sparse)["trend_slope"] == "unknown"
+    # Legacy 262-pt cache with trailing partial week gets trimmed when complete_weeks_only=False.
+    legacy_series = [20.0] * 261 + [999.0]
+    assert analyze_interest_series(legacy_series, complete_weeks_only=False)["peak_interest"] == pytest.approx(20.0)
+
+    # Seed a legacy empty cache file and verify it is treated as miss & never re-cached on empty.
+    cache_dir = tmp_path / "cache"
+    trends_cache = DiskCache(cache_dir, namespace="trends")
+    from pipeline.step2_trends import make_batch_cache_key
+
+    key = make_batch_cache_key(["jwt validator"], benchmark_keyword="regex tester")
+    trends_cache.set(key, {"series": {"jwt validator": [], "regex tester": []}})
+    legacy_cache_file = trends_cache.path_for(key)
+
+    class _EmptyThenValidProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def fetch_interest_over_time(self, keywords, timeframe, geo):
+            self.calls += 1
+            return ({kw: [] for kw in keywords}, True)
+
+    raw_path = tmp_path / "1_raw.json"
+    out_path = tmp_path / "2_trends.json"
+    raw_path.write_text(
+        json.dumps({"keywords": [{"keyword": "jwt validator", "industry": "dev_ai"}]}),
+        encoding="utf-8",
+    )
+    provider = _EmptyThenValidProvider()
+    res = run_trends_filter(
+        input_path=raw_path,
+        output_path=out_path,
+        cache_dir=cache_dir,
+        trends_provider=provider,
+        delay_sec=0.0,
+    )
+    assert provider.calls == 1
+    assert res["candidates"][0]["demand_status"] == "unknown"
+    assert res["candidates"][0]["normalized_interest"] is None
+    # New code must NOT write empty responses to cache.
+    if legacy_cache_file.exists():
+        # Legacy pre-seeded file wasn't overwritten with another empty response.
+        data = json.loads(legacy_cache_file.read_text(encoding="utf-8"))
+        assert "complete_weeks_only" not in (data.get("metadata") or {})
+
+
+def test_navigational_overrides_one_line_fact_and_competition_score(tmp_path: Path) -> None:
+    """Fixes 1, 3-split, 9, 12: big_site_tool vs small_site_tool, no allowlist, force-skip, 1-line fact."""
+    from pipeline.step3_serp_audit import apply_audit_guardrails
+
+    assert not hasattr(config, "NON_NAVIGATIONAL_ALLOWLIST")
+
+    small_site_classes = [
+        SerpResultClassification(position=1, domain="reddit.com", category="forum"),
+        SerpResultClassification(position=2, domain="blog.example", category="article"),
+        SerpResultClassification(position=3, domain="tinyhobby.example", category="small_site_tool"),
+    ]
+    big_site_classes = [
+        SerpResultClassification(position=1, domain="omnicalculator.com", category="big_site_tool"),
+        SerpResultClassification(position=2, domain="official.example", category="official_page"),
+        SerpResultClassification(position=3, domain="calculator.net", category="big_site_tool"),
+    ]
+    assert compute_competition_score(small_site_classes) > compute_competition_score(big_site_classes)
+    # Page full of small_site_tools scores 5.0 vs big_site_tools 1.0.
+    all_small = [SerpResultClassification(position=i, domain=f"hobby{i}.example", category="small_site_tool") for i in range(1, 6)]
+    all_big = [SerpResultClassification(position=i, domain="omnicalculator.com", category="big_site_tool") for i in range(1, 6)]
+    assert compute_competition_score(all_small) == 5.0
+    assert compute_competition_score(all_big) == 1.0
+
+    # Misclassified small_site_tool on omnicalculator.com upgrades deterministically to big_site_tool.
+    base = SerpAuditResult(
+        keyword="test tool",
+        has_clear_tool_intent=True,
+        is_navigational=False,
+        google_widget_blocks_clicks=False,
+        answered_by_one_line_fact=False,
+        result_classifications=[
+            SerpResultClassification(position=1, domain="www.omnicalculator.com", category="small_site_tool"),
+            SerpResultClassification(position=2, domain="tinyhobby.example", category="small_site_tool"),
+        ],
+        weakness_reasons=["Small site #2"],
+        execution_type="Client-Side",
+        verdict="BUILD",
+    )
+    upgraded = apply_audit_guardrails(base, "test tool")
+    assert upgraded.result_classifications[0].category == "big_site_tool"
+    assert upgraded.result_classifications[1].category == "small_site_tool"
+
+    # Force-skip navigational list overrides even BUILD from model.
+    for kw in ("cargo planner", "wise price calculator", "rent vs buy calculator nyt"):
+        g = apply_audit_guardrails(base.model_copy(update={"keyword": kw}), kw)
+        assert g.is_navigational is True
+        assert g.verdict == "SKIP"
+
+    # Without allowlist, raw navigational decision from classifier is respected (no silent un-skipping).
+    raw_nav = base.model_copy(update={"keyword": "stripe fee calculator", "is_navigational": True, "verdict": "SKIP"})
+    g_raw = apply_audit_guardrails(raw_nav, "stripe fee calculator")
+    assert g_raw.is_navigational is True
+    assert g_raw.verdict == "SKIP"
+
+    # 1-line fact forces SKIP.
+    fact = base.model_copy(update={"answered_by_one_line_fact": True, "verdict": "BUILD"})
+    assert apply_audit_guardrails(fact, "how many feet in a meter").verdict == "SKIP"
+
+
+def test_duplicate_merging_plurals_and_url_overlap() -> None:
+    """Fix 7 & 11: Greedy non-chaining duplicate merge, word order + to/for preserved."""
+    # Word order & prepositions ("to", "for") are preserved; pure fluff ("online", "free") stripped.
+    assert canonicalize_for_dedup("yaml to json") != canonicalize_for_dedup("json to yaml")
+    assert canonicalize_for_dedup("wire gauge for generator") != canonicalize_for_dedup("wire gauge")
+    assert canonicalize_for_dedup("online free fiverr fees") == canonicalize_for_dedup("fiverr fee")
+    assert canonicalize_for_dedup("stripe fee calculator") != canonicalize_for_dedup("stripe fee converter")
+
+    # Non-chaining test:
+    # A (norm=90) has {u1, u2, u3, u4, u5}
+    # B (norm=60) shares 3 URLs with A ({u1, u2, u3}) + has {x1, x2} -> merges into A
+    # C (norm=40) shares 3 URLs with B ({u3, x1, x2}) BUT only 1 URL with A ({u3}) -> NO chaining, stays separate!
+    opps = [
+        {
+            "keyword": "fiverr fees",
+            "normalized_interest": 90.0,
+            "organic_results": [{"link": f"https://u{i}.example/p"} for i in range(1, 6)],
+        },
+        {
+            "keyword": "fiverr fee",
+            "normalized_interest": 45.0,
+            "organic_results": [{"link": "https://other.example/x"}],
+        },
+        {
+            "keyword": "fiverr seller math",
+            "normalized_interest": 60.0,
+            "organic_results": [
+                {"link": "https://www.u1.example/p/"},
+                {"link": "https://u2.example/p"},
+                {"link": "https://u3.example/p"},
+                {"link": "https://x1.example/x"},
+                {"link": "https://x2.example/x"},
+            ],
+        },
+        {
+            "keyword": "adjacent chain keyword",
+            "normalized_interest": 40.0,
+            "organic_results": [
+                {"link": "https://u3.example/p"},
+                {"link": "https://x1.example/x"},
+                {"link": "https://x2.example/x"},
+                {"link": "https://y1.example/y"},
+                {"link": "https://y2.example/y"},
+            ],
+        },
+    ]
+
+    merged = merge_duplicate_opportunities(opps)
+    assert len(merged) == 2
+    by_kw = {m["keyword"]: m for m in merged}
+    assert "fiverr fees" in by_kw
+    assert set(by_kw["fiverr fees"]["variants"]) == {"fiverr fee", "fiverr seller math"}
+    assert "adjacent chain keyword" in by_kw
+    assert by_kw["adjacent chain keyword"]["variants"] == []
+
+
+def test_blueprint_prompt_rules_and_strict_validation_failure(tmp_path: Path) -> None:
+    """Fixes 13, 14, 15: Ad-supported static-page prompt rules + strict validation error before caching."""
+    tools = [
+        {"keyword": "dmarc checker", "industry": "infra_dns", "weakness_reasons": ["Forum #1"], "top_domains": ["reddit.com"]},
+        {"keyword": "spf validator", "industry": "infra_dns", "weakness_reasons": ["Blog #1"], "top_domains": ["blog.example"]},
+    ]
+    prompt = build_blueprint_prompt(tools)
+    assert "ad-supported" in prompt.lower()
+    assert "never claim or propose 'ad-free'" in prompt.lower()
+    assert "never recommend a single-page application" in prompt.lower()
+    assert "static or pre-rendered" in prompt.lower()
+
+    # Blueprint missing "spf validator" must fail loudly and must NOT be written to cache.
+    bad_bp = SiteBlueprint(
+        executive_summary="Missing one",
+        top_recommended_hub="DNS Hub",
+        clusters=[
+            NicheCluster(
+                niche_name="DNS Hub",
+                site_concept="Static DNS site",
+                target_audience="Sysadmins",
+                primary_rpm_tier="High",
+                monetization_strategy="Ads",
+                shared_architecture="Static HTML per tool",
+                internal_linking_strategy="Footer links",
+                tools=[
+                    BlueprintToolPlan(
+                        keyword="dmarc checker",
+                        tool_name="DMARC Checker",
+                        url_slug="/dmarc-checker",
+                        page_title="DMARC Checker",
+                        execution_type="Oracle-Backend",
+                        mvp_scope="Check DMARC",
+                        differentiator="Forum #1",
+                    )
+                ],
+            )
+        ],
+        recommended_build_order=["dmarc checker"],
+    )
+    bp_cache = DiskCache(tmp_path / "cache", namespace="blueprint")
+    fake_client = MagicMock()
+    fake_client.models.generate_content.return_value = SimpleNamespace(parsed=bad_bp, text="")
+
+    with pytest.raises(BlueprintValidationError):
+        generate_site_blueprint(
+            top_tools=tools,
+            cache=bp_cache,
+            gemini_api_key="test-key",
+            client=fake_client,
+        )
+    assert list((tmp_path / "cache" / "blueprint").glob("*.json")) == []
+
+    # Duplicate keyword validation also fails loudly.
+    dup_bp = bad_bp.model_copy(deep=True)
+    dup_bp.clusters[0].tools.append(dup_bp.clusters[0].tools[0].model_copy())
+    with pytest.raises(BlueprintValidationError, match="duplicate"):
+        validate_blueprint_tools(dup_bp, tools)
+
+
+def test_step3_full_and_interrupted_runs_preserve_existing_rows(tmp_path: Path) -> None:
+    """Fix 4: Full step 3 runs and interrupted partial runs never delete wave 2 or unreached rows."""
+    trends_path = tmp_path / "2_trends.json"
+    audited_path = tmp_path / "3_audited.json"
+    wave2_path = tmp_path / "3b_wave2.json"
+    cache_dir = tmp_path / "cache"
+
+    # Existing file contains a Wave 2 dev_ai row + an unreached infra_dns row.
+    audited_path.write_text(
+        json.dumps(
+            {
+                "opportunities": [
+                    {
+                        "keyword": "wave2 hidden tool",
+                        "industry": "dev_ai",
+                        "source": "wave2",
+                        "audit": _make_v3_audit("wave2 hidden tool", verdict="BUILD").model_dump(),
+                    },
+                    {
+                        "keyword": "unreached infra row",
+                        "industry": "infra_dns",
+                        "audit": _make_v3_audit("unreached infra row", verdict="BUILD").model_dump(),
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    trends_path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {"keyword": "new dev tool", "industry": "dev_ai", "normalized_interest": 60.0},
+                    {"keyword": "boom second tool", "industry": "infra_dns", "normalized_interest": 50.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    serp_resp = MagicMock()
+    serp_resp.json.return_value = {"organic": [{"position": 1, "title": "Blog", "link": "https://b.example/1", "snippet": "S"}]}
+    serp_resp.raise_for_status = MagicMock()
+    mock_session = MagicMock()
+    mock_session.post.return_value = serp_resp
+
+    raw_nav_audit = _make_v3_audit("new dev tool", verdict="BUILD")
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = [
+        SimpleNamespace(parsed=raw_nav_audit, text=""),
+        RuntimeError("Simulated mid-run interrupt"),
+    ]
+
+    with pytest.raises(RuntimeError, match="Simulated mid-run interrupt"):
+        run_serp_audit(
+            input_path=trends_path,
+            output_path=audited_path,
+            wave2_output_path=wave2_path,
+            cache_dir=cache_dir,
+            industry="all",
+            serper_api_key="test-serper",
+            gemini_api_key="test-gemini",
+            session=mock_session,
+            genai_client_factory=lambda _k: mock_client,
+            gemini_delay_sec=0.0,
+        )
+
+    after_interrupt = json.loads(audited_path.read_text(encoding="utf-8"))["opportunities"]
+    kws_after_interrupt = {o["keyword"] for o in after_interrupt}
+    assert kws_after_interrupt == {"wave2 hidden tool", "unreached infra row", "new dev tool"}
+    new_row = next(o for o in after_interrupt if o["keyword"] == "new dev tool")
+    assert "raw_is_navigational" in new_row["audit"]
+    assert "raw_verdict" in new_row["audit"]
+
+    # Now finish full industry="all" run cleanly — must STILL preserve wave 2 & unreached rows.
+    mock_client2 = MagicMock()
+    mock_client2.models.generate_content.side_effect = [
+        SimpleNamespace(parsed=_make_v3_audit("boom second tool", verdict="BUILD"), text=""),
+    ]
+    res = run_serp_audit(
+        input_path=trends_path,
+        output_path=audited_path,
+        wave2_output_path=wave2_path,
+        cache_dir=cache_dir,
+        industry="all",
+        serper_api_key="test-serper",
+        gemini_api_key="test-gemini",
+        session=mock_session,
+        genai_client_factory=lambda _k: mock_client2,
+        gemini_delay_sec=0.0,
+    )
+    final_kws = {o["keyword"] for o in res["opportunities"]}
+    assert final_kws == {"wave2 hidden tool", "unreached infra row", "new dev tool", "boom second tool"}
+
+
+def test_anchor_scaling_refuses_sub10_and_uses_midpoint_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 6: Do not trust anchor ratios when either term reads <10; resolve via mid-sized bridge."""
+    from pipeline.step2_trends import compute_industry_anchor_scales
+
+    monkeypatch.setattr(
+        config,
+        "INDUSTRY_CONFIGS",
+        {
+            "dev_ai": {"benchmark": "regex tester", "rpm_tier": "High", "seeds": ["jwt"]},
+            "fintech_freelance": {"benchmark": "stripe fee calculator", "rpm_tier": "High", "seeds": ["stripe fee"]},
+            "dead_tiny": {"benchmark": "ultra obscure bench", "rpm_tier": "High", "seeds": ["x"]},
+        },
+    )
+
+    class _BridgeProvider:
+        def fetch_interest_over_time(self, keywords, timeframe, geo):
+            s = set(keywords)
+            # Direct fintech vs global_anchor: stripe reads 1.5 (< 10!) vs regex 60 -> UNTRUSTED.
+            if s == {"stripe fee calculator", "regex tester"}:
+                return ({"stripe fee calculator": [1.5] * 105, "regex tester": [60.0] * 105}, False)
+            # Bridge calibration: paypal fee calculator vs regex tester -> both >= 10 (15 vs 60 -> 0.25x).
+            if s == {"paypal fee calculator", "regex tester"}:
+                return ({"paypal fee calculator": [15.0] * 105, "regex tester": [60.0] * 105}, False)
+            # Fintech vs bridge: stripe vs paypal -> both >= 10 (20 vs 50 -> 0.40x).
+            if s == {"stripe fee calculator", "paypal fee calculator"}:
+                return ({"stripe fee calculator": [20.0] * 105, "paypal fee calculator": [50.0] * 105}, False)
+            # Ultra obscure bench reads <10 everywhere -> must remain None.
+            return ({kw: ([0.5] * 105 if kw == "ultra obscure bench" else [50.0] * 105) for kw in keywords}, False)
+
+    scales, _, _, _ = compute_industry_anchor_scales(
+        ["dev_ai", "fintech_freelance", "dead_tiny"],
+        cache=DiskCache(tmp_path / "cache", namespace="trends"),
+        bridge_terms=["paypal fee calculator"],
+        trends_provider=_BridgeProvider(),
+        delay_sec=0.0,
+    )
+    assert scales["dev_ai"] == 1.0
+    # 0.40 * 0.25 = 0.10 (trusted 2-hop via >=10 on both hops, never trusting the 1.5 direct reading!)
+    assert scales["fintech_freelance"] == pytest.approx(0.10)
+    assert scales["dead_tiny"] is None
+
+
+def test_percentile_demand_no_cap_above_100_and_200() -> None:
+    """Fix 2: Demand points scale by percentile rank among BUILD candidates with zero caps."""
+    opps = [
+        {
+            "keyword": f"tool val {val}",
+            "industry": "dev_ai",
+            "normalized_interest": val,
+            "cross_industry_interest": val,
+            "trend_slope": "stable",
+            "audit": _make_v3_audit(f"tool val {val}", verdict="BUILD", categories=["forum", "article"]).model_dump(),
+        }
+        for val in (30.0, 120.0, 350.0, 1500.0)
+    ]
+    df = rank_opportunities_dataframe(opps)
+    assert all(v == "BUILD" for v in df["verdict"])
+    scores = dict(zip(df["keyword"], df["composite_score"]))
+    # Same competition/trend/RPM -> scores MUST strictly increase with demand above 100 and 200!
+    assert scores["tool val 1500.0"] > scores["tool val 350.0"] > scores["tool val 120.0"] > scores["tool val 30.0"]
+
+
 

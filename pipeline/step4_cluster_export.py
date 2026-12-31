@@ -1,34 +1,45 @@
-"""Stage 4: Multi-industry Pandas ranking and 30-tool Gemini site blueprint generator."""
+"""Stage 4: Deduplicate, filter, deterministically score, and build static-page blueprint."""
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
+from urllib.parse import urlparse
 
 import pandas as pd
 from pydantic import BaseModel
 
 import config
+from pipeline.step3_serp_audit import compute_competition_score
 from utils.cache import DiskCache, compute_md5
+from utils.filters import canonicalize_for_dedup, has_stale_year
 from utils.llm import default_genai_client_factory, generate_structured_json
 
-BLUEPRINT_PROMPT_VERSION = "v2"
+BLUEPRINT_PROMPT_VERSION = "v3"
+
+
+class BlueprintValidationError(ValueError):
+    """Raised when the LLM blueprint omits, duplicates, or invents tool keywords."""
 
 
 class BlueprintToolPlan(BaseModel):
-    """Execution plan for an individual micro-tool inside a niche hub."""
+    """Execution plan for an individual static/pre-rendered micro-tool page."""
 
     keyword: str
     tool_name: str
+    url_slug: str = ""
+    page_title: str = ""
     execution_type: Literal["Client-Side", "Oracle-Backend"]
     mvp_scope: str
     differentiator: str
 
 
 class NicheCluster(BaseModel):
-    """A cohesive multi-tool niche website cluster."""
+    """A cohesive multi-tool niche website cluster using per-tool static pages."""
 
     niche_name: str
     site_concept: str
@@ -41,7 +52,7 @@ class NicheCluster(BaseModel):
 
 
 class SiteBlueprint(BaseModel):
-    """Structured blueprint grouping top micro-tools into cohesive single-domain hubs."""
+    """Structured blueprint grouping top BUILD tools into cohesive ad-supported hubs."""
 
     executive_summary: str
     top_recommended_hub: str = ""
@@ -49,45 +60,248 @@ class SiteBlueprint(BaseModel):
     recommended_build_order: list[str]
 
 
-def compute_composite_score(row: dict[str, Any]) -> float:
-    """Compute a deterministic ranking score strictly from observed Stage 2 & 3 fields."""
-    weak_serp = float(row.get("weak_serp_score", 0))
-    raw_norm = row.get("normalized_interest")
-    demand_interest = float(raw_norm if raw_norm is not None else row.get("avg_interest", 0.0))
-    trend_slope = str(row.get("trend_slope", "stable"))
-    rpm_tier = str(row.get("estimated_rpm_tier", "Low"))
-    execution_type = str(row.get("execution_type", "Oracle-Backend"))
-    widget_blocked = bool(row.get("google_widget_blocks_clicks", False))
-    verdict = str(row.get("verdict", "SKIP"))
+def _normalize_url_for_dedup(url: str) -> str:
+    parsed = urlparse(url.strip())
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = parsed.path.rstrip("/") or "/"
+    return f"{host}{path}"
 
-    base = (weak_serp * 10.0 * config.SCORE_WEIGHT_WEAK_SERP) + (
-        demand_interest * config.SCORE_WEIGHT_DEMAND
+
+def merge_duplicate_opportunities(
+    opportunities: list[dict[str, Any]],
+    url_overlap_threshold: int = 3,
+) -> list[dict[str, Any]]:
+    """Merge duplicates comparing ONLY against each group's kept keyword (no chaining).
+
+    Two keywords merge only if the candidate matches the group's kept winner by
+    order-preserving canonical form (`to`/`for` kept) OR shares >=3 of 5 SERP URLs.
+    """
+    n = len(opportunities)
+    if n <= 1:
+        return [dict(item, variants=list(item.get("variants") or [])) for item in opportunities]
+
+    def _keep_rank(rec: dict[str, Any]) -> tuple[float, float, int, str]:
+        norm = rec.get("normalized_interest")
+        cross = rec.get("cross_industry_interest")
+        is_build = 1 if rec.get("audit", {}).get("verdict") == "BUILD" else 0
+        return (
+            float(norm) if norm is not None else -1.0,
+            float(cross) if cross is not None else -1.0,
+            is_build,
+            str(rec.get("keyword") or ""),
+        )
+
+    def _extract_urls(rec: dict[str, Any]) -> set[str]:
+        raw_results = rec.get("organic_results") or []
+        if raw_results:
+            return {
+                _normalize_url_for_dedup(r["link"])
+                for r in raw_results[:5]
+                if isinstance(r, dict) and r.get("link")
+            }
+        return {
+            _normalize_url_for_dedup(str(u))
+            for u in (rec.get("top_urls") or [])[:5]
+            if str(u).strip()
+        }
+
+    ordered = sorted(opportunities, key=_keep_rank, reverse=True)
+    groups: list[dict[str, Any]] = []
+    for item in ordered:
+        kw = str(item.get("keyword") or "")
+        canon = canonicalize_for_dedup(kw)
+        urls = _extract_urls(item)
+
+        matched_group: dict[str, Any] | None = None
+        for grp in groups:
+            if canon and canon == grp["canon"]:
+                matched_group = grp
+                break
+            if (
+                len(urls) >= url_overlap_threshold
+                and len(grp["urls"]) >= url_overlap_threshold
+                and len(urls & grp["urls"]) >= url_overlap_threshold
+            ):
+                matched_group = grp
+                break
+
+        if matched_group is None:
+            winner = dict(item)
+            winner_kw = kw.strip().lower()
+            variants = [
+                str(v).strip().lower()
+                for v in (winner.get("variants") or [])
+                if str(v).strip().lower() and str(v).strip().lower() != winner_kw
+            ]
+            winner["variants"] = sorted(set(variants))
+            groups.append({"winner": winner, "canon": canon, "urls": urls})
+        else:
+            winner = matched_group["winner"]
+            winner_kw = str(winner.get("keyword") or "").strip().lower()
+            variants_set = set(winner.get("variants") or [])
+            alt_kw = kw.strip().lower()
+            if alt_kw and alt_kw != winner_kw:
+                variants_set.add(alt_kw)
+            for v in item.get("variants") or []:
+                v_clean = str(v).strip().lower()
+                if v_clean and v_clean != winner_kw:
+                    variants_set.add(v_clean)
+            winner["variants"] = sorted(variants_set)
+
+    return [grp["winner"] for grp in groups]
+
+
+def _resolve_competition_score(audit: dict[str, Any]) -> float:
+    classifications = audit.get("result_classifications")
+    if isinstance(classifications, list) and classifications:
+        normalized_classes: list[dict[str, Any]] = []
+        for entry in classifications:
+            if not isinstance(entry, dict):
+                normalized_classes.append(entry)
+                continue
+            cat = str(entry.get("category") or "other")
+            dom = str(entry.get("domain") or "")
+            if cat == "dedicated_tool":
+                cat = "big_site_tool" if config.is_big_tool_domain(dom) else "small_site_tool"
+            elif cat == "small_site_tool" and config.is_big_tool_domain(dom):
+                cat = "big_site_tool"
+            normalized_classes.append({**entry, "category": cat})
+        return compute_competition_score(normalized_classes)
+    if audit.get("competition_score") is not None:
+        return float(audit["competition_score"])
+    return float(audit.get("weak_serp_score", 0.0))
+
+
+def _compute_percentile_demand_points(
+    demand_val: float | None,
+    verdict: str,
+    sorted_build_demands: list[float] | None,
+) -> float:
+    """Score demand strictly by percentile rank among BUILD candidates (0..45, uncapped)."""
+    if demand_val is None or (isinstance(demand_val, float) and math.isnan(demand_val)):
+        return 0.0
+    if verdict == "UNKNOWN_DEMAND":
+        return 0.0
+
+    if not sorted_build_demands:
+        # Standalone single-row fallback when invoked directly without cohort context.
+        return config.DEMAND_MAX_POINTS if verdict == "BUILD" else 0.0
+
+    n = len(sorted_build_demands)
+    val = float(demand_val)
+    less = bisect_left(sorted_build_demands, val)
+    right = bisect_right(sorted_build_demands, val)
+    eq = right - less
+
+    if verdict == "BUILD":
+        if n <= 1:
+            pct = 1.0
+        else:
+            mid_rank = less + 0.5 * max(0, eq - 1)
+            pct = min(1.0, max(0.0, mid_rank / (n - 1)))
+    else:
+        pct = min(1.0, max(0.0, (less + 0.5 * eq) / n))
+    return round(config.DEMAND_MAX_POINTS * pct, 2)
+
+
+def compute_composite_score(
+    row: dict[str, Any],
+    build_demands: list[float] | None = None,
+) -> float:
+    """Compute rebalanced 0-100 score: 45 competition + 45 BUILD percentile demand + 5 trend + 5 RPM."""
+    comp = row.get("competition_score")
+    if comp is None:
+        comp = row.get("weak_serp_score", 0.0)
+    comp_val = max(0.0, min(10.0, float(comp)))
+    comp_points = (comp_val / 10.0) * config.COMPETITION_MAX_POINTS
+
+    demand_raw = row.get("cross_industry_interest")
+    if demand_raw is None and row.get("verdict") != "UNKNOWN_DEMAND":
+        demand_raw = row.get("normalized_interest")
+    if demand_raw is None and row.get("verdict") != "UNKNOWN_DEMAND":
+        demand_raw = row.get("avg_interest")
+
+    demand_float = (
+        None
+        if (demand_raw is None or (isinstance(demand_raw, float) and math.isnan(demand_raw)))
+        else max(0.0, float(demand_raw))
     )
-    score = (
-        base
-        + config.TREND_BONUSES.get(trend_slope, 0.0)
-        + config.RPM_BONUSES.get(rpm_tier, 0.0)
-        + config.EXECUTION_BONUSES.get(execution_type, 0.0)
-        + (config.WIDGET_BLOCK_PENALTY if widget_blocked else 0.0)
-        + (config.SKIP_VERDICT_PENALTY if verdict != "BUILD" else 0.0)
+    demand_points = _compute_percentile_demand_points(
+        demand_float,
+        str(row.get("verdict", "BUILD")),
+        build_demands,
     )
-    return round(max(0.0, score), 2)
+
+    trend_slope = str(row.get("trend_slope", "unknown"))
+    trend_points = config.TREND_POINTS.get(trend_slope, 0.0)
+
+    rpm_tier = str(row.get("estimated_rpm_tier", "Low"))
+    rpm_points = config.RPM_POINTS.get(rpm_tier, 0.0)
+
+    return round(comp_points + demand_points + trend_points + rpm_points, 2)
+
+
+def _evaluate_verdict(
+    keyword: str,
+    audit: dict[str, Any],
+    normalized_interest: float | None,
+    cross_industry_interest: float | None,
+    demand_status: str | None = None,
+) -> tuple[str, bool, list[str]]:
+    """Apply stale-year, navigational force-skips, UNKNOWN_DEMAND, and MIN_BUILD_INTEREST."""
+    kw_lower = keyword.strip().lower()
+    is_nav = bool(audit.get("is_navigational", False))
+    verdict = str(audit.get("verdict", "SKIP"))
+    reasons = list(audit.get("weakness_reasons", []))
+
+    if kw_lower in config.NAVIGATIONAL_FORCE_SKIP:
+        is_nav = True
+        verdict = "SKIP"
+
+    if (
+        has_stale_year(keyword)
+        or not bool(audit.get("has_clear_tool_intent", True))
+        or is_nav
+        or bool(audit.get("google_widget_blocks_clicks", False))
+        or bool(audit.get("answered_by_one_line_fact", False))
+    ):
+        verdict = "SKIP"
+        if has_stale_year(keyword) and "Stale year in keyword" not in reasons:
+            reasons.append("Stale year in keyword")
+
+    if verdict == "BUILD":
+        if (
+            demand_status == "unknown"
+            or normalized_interest is None
+            or cross_industry_interest is None
+        ):
+            verdict = "UNKNOWN_DEMAND"
+        elif cross_industry_interest < config.MIN_BUILD_INTEREST:
+            verdict = "LOW_DEMAND"
+
+    return verdict, is_nav, reasons
 
 
 def rank_opportunities_dataframe(opportunities: list[dict[str, Any]]) -> pd.DataFrame:
-    """Flatten Stage 3 opportunities into a ranked Pandas DataFrame."""
+    """Deduplicate, filter, percentile-score, and flatten opportunities into a ranked DataFrame."""
     columns = [
         "rank",
         "keyword",
+        "variants",
         "industry",
         "composite_score",
         "verdict",
         "has_clear_tool_intent",
-        "weak_serp_score",
+        "is_navigational",
+        "answered_by_one_line_fact",
+        "competition_score",
         "estimated_rpm_tier",
         "execution_type",
         "google_widget_blocks_clicks",
         "normalized_interest",
+        "cross_industry_interest",
         "avg_interest",
         "peak_interest",
         "trend_slope",
@@ -102,65 +316,135 @@ def rank_opportunities_dataframe(opportunities: list[dict[str, Any]]) -> pd.Data
     if not opportunities:
         return pd.DataFrame(columns=columns)
 
+    deduped = merge_duplicate_opportunities(opportunities)
+    verdict_priority_map = {"BUILD": 3, "LOW_DEMAND": 2, "UNKNOWN_DEMAND": 1, "SKIP": 0}
     rows: list[dict[str, Any]] = []
-    for item in opportunities:
+
+    for item in deduped:
         audit = item.get("audit", {})
+        keyword = str(item.get("keyword") or "")
+        industry = str(item.get("industry") or "general")
+        demand_status = item.get("demand_status")
+
+        norm_raw = item.get("normalized_interest")
+        if norm_raw is None and demand_status != "unknown":
+            norm_raw = item.get("avg_interest")
+        norm_val = float(norm_raw) if norm_raw is not None else None
+
+        cross_raw = item.get("cross_industry_interest")
+        if cross_raw is None and norm_val is not None and demand_status != "unknown":
+            if "cross_industry_interest" not in item:
+                cross_raw = norm_val
+        cross_val = float(cross_raw) if cross_raw is not None else None
+
+        avg_raw = item.get("avg_interest")
+        avg_val = float(avg_raw) if avg_raw is not None else None
+
+        comp_score = _resolve_competition_score(audit)
+        verdict, is_nav, reasons = _evaluate_verdict(
+            keyword, audit, norm_val, cross_val, demand_status=demand_status
+        )
+        rpm_tier = (
+            config.get_industry_rpm_tier(industry)
+            if industry in config.INDUSTRY_CONFIGS
+            else str(audit.get("estimated_rpm_tier") or "Low")
+        )
+
         flat = {
-            "keyword": item.get("keyword", ""),
-            "industry": str(item.get("industry") or "general"),
-            "verdict": audit.get("verdict", "SKIP"),
+            "keyword": keyword,
+            "variants": " | ".join(item.get("variants") or []),
+            "industry": industry,
+            "verdict": verdict,
             "has_clear_tool_intent": bool(audit.get("has_clear_tool_intent", True)),
-            "weak_serp_score": int(audit.get("weak_serp_score", 1)),
-            "estimated_rpm_tier": audit.get("estimated_rpm_tier", "Low"),
+            "is_navigational": is_nav,
+            "answered_by_one_line_fact": bool(audit.get("answered_by_one_line_fact", False)),
+            "competition_score": comp_score,
+            "estimated_rpm_tier": rpm_tier,
             "execution_type": audit.get("execution_type", "Oracle-Backend"),
             "google_widget_blocks_clicks": bool(audit.get("google_widget_blocks_clicks", False)),
-            "normalized_interest": float(
-                item["normalized_interest"]
-                if item.get("normalized_interest") is not None
-                else item.get("avg_interest", 0.0)
-            ),
-            "avg_interest": float(item.get("avg_interest", 0.0)),
+            "normalized_interest": norm_val,
+            "cross_industry_interest": cross_val,
+            "avg_interest": avg_val,
             "peak_interest": float(item.get("peak_interest", 0.0)),
-            "trend_slope": item.get("trend_slope", "stable"),
+            "trend_slope": str(item.get("trend_slope") or "unknown"),
             "trend_slope_value": float(item.get("trend_slope_value", 0.0)),
             "has_answer_box": bool(item.get("has_answer_box", False)),
             "has_knowledge_graph": bool(item.get("has_knowledge_graph", False)),
-            "weakness_reasons": " | ".join(audit.get("weakness_reasons", [])),
+            "weakness_reasons": " | ".join(reasons),
             "top_domains": " | ".join(item.get("top_domains", [])),
             "seed": item.get("seed", ""),
             "modifier": item.get("modifier", ""),
+            "_verdict_priority": verdict_priority_map.get(verdict, 0),
+            "_sort_demand": cross_val if cross_val is not None else -1.0,
         }
-        flat["composite_score"] = compute_composite_score(flat)
-        flat["_verdict_priority"] = 1 if flat["verdict"] == "BUILD" else 0
         rows.append(flat)
+
+    sorted_build_demands = sorted(
+        float(r["cross_industry_interest"])
+        for r in rows
+        if r["verdict"] == "BUILD" and r["cross_industry_interest"] is not None
+    )
+    for flat in rows:
+        flat["composite_score"] = compute_composite_score(
+            flat,
+            build_demands=sorted_build_demands,
+        )
 
     df = pd.DataFrame(rows)
     df = df.sort_values(
-        by=["_verdict_priority", "composite_score", "weak_serp_score", "normalized_interest"],
+        by=["_verdict_priority", "composite_score", "competition_score", "_sort_demand"],
         ascending=[False, False, False, False],
     ).reset_index(drop=True)
     df.insert(0, "rank", range(1, len(df) + 1))
-    df = df.drop(columns=["_verdict_priority"])
+    df = df.drop(columns=["_verdict_priority", "_sort_demand"])
     return df[columns]
 
 
 def build_blueprint_prompt(top_tools: list[dict[str, Any]]) -> str:
-    """Build prompt asking Gemini to cluster top BUILD tools across industries and pick #1 hub."""
+    """Build prompt enforcing ad-supported sites, per-tool static pages, and 1-to-1 coverage."""
     tools_json = json.dumps(top_tools, indent=2, ensure_ascii=False)
     return (
         "You are a micro-SaaS & programmatic SEO portfolio architect.\n"
-        "Compare the top-ranked BUILD micro-tools across their industries and group them into cohesive single-domain "
-        "niche website hubs (3-8 hubs).\n"
+        "Group ALL provided BUILD micro-tools into cohesive single-domain niche website hubs (3-8 hubs).\n"
         "STRICT RULES:\n"
-        "1. Use ONLY the provided keywords, industries, and metrics; do NOT invent search volume or keyword difficulty numbers.\n"
-        "2. Every keyword in the input list must appear in a cluster's `tools` list.\n"
-        "3. Tailor `shared_architecture` and `monetization_strategy` to the cluster's dominant `execution_type` "
-        "(Client-Side vs Oracle-Backend) and `estimated_rpm_tier`.\n"
-        "4. Highlight concrete differentiators grounded in `weakness_reasons` and `top_domains`.\n"
-        "5. Set `top_recommended_hub` to the single #1 overall hub to build first (explaining why in `executive_summary` "
-        "based on weak SERP scores, High RPM, Client-Side low maintenance, and cross-tool internal linking potential).\n\n"
+        "1. MONETIZATION: All sites will be monetized with display ads (ad-supported). NEVER claim or propose "
+        "'ad-free' or 'no ads' as a differentiator.\n"
+        "2. ARCHITECTURE: NEVER recommend a single-page application (SPA). Require a separate static or pre-rendered "
+        "HTML page per micro-tool, each with its own dedicated `url_slug`, SEO `page_title`, and on-page explanation/FAQ.\n"
+        "3. DATA GROUNDING: Every tool's `differentiator` MUST cite ONLY observed weaknesses in `weakness_reasons` "
+        "and `top_domains` from the JSON below. Never invent search volume, traffic, or unverified claims.\n"
+        "4. COMPLETE 1-TO-1 COVERAGE: Every `keyword` in the input JSON MUST appear in EXACTLY ONE cluster's `tools` list. "
+        "Do NOT omit, duplicate, rename, or invent any keywords.\n"
+        "5. Set `top_recommended_hub` to the single #1 overall hub to build first and explain why in `executive_summary`.\n\n"
         f"Top Tools Data:\n{tools_json}\n"
     )
+
+
+def validate_blueprint_tools(
+    blueprint: SiteBlueprint,
+    top_tools: list[dict[str, Any]],
+) -> None:
+    """Verify every input keyword appears exactly once in `blueprint` (fail loudly if not)."""
+    expected = [str(row["keyword"]).strip().lower() for row in top_tools]
+    returned = [
+        str(tool.keyword).strip().lower()
+        for cluster in blueprint.clusters
+        for tool in cluster.tools
+    ]
+
+    if len(returned) != len(set(returned)):
+        seen: set[str] = set()
+        dups = [kw for kw in returned if kw in seen or seen.add(kw)]
+        raise BlueprintValidationError(f"Blueprint contains duplicate tool keywords: {dups}")
+
+    expected_set = set(expected)
+    returned_set = set(returned)
+    missing = sorted(expected_set - returned_set)
+    extra = sorted(returned_set - expected_set)
+    if missing or extra:
+        raise BlueprintValidationError(
+            f"Blueprint keyword mismatch — missing={missing}, extra={extra}"
+        )
 
 
 def generate_site_blueprint(
@@ -171,11 +455,11 @@ def generate_site_blueprint(
     client_factory: Callable[[str], Any] = default_genai_client_factory,
     model_name: str = config.GEMINI_MODEL,
 ) -> tuple[SiteBlueprint, bool]:
-    """Cluster top BUILD tools into cohesive niche site hubs via Gemini structured output."""
+    """Cluster top BUILD tools into cohesive ad-supported hubs and validate 1-to-1 coverage."""
     if not top_tools:
         return (
             SiteBlueprint(
-                executive_summary="No audited BUILD tools were available to build a site blueprint.",
+                executive_summary="No audited BUILD tools met the demand threshold to build a site blueprint.",
                 top_recommended_hub="",
                 clusters=[],
                 recommended_build_order=[],
@@ -184,14 +468,18 @@ def generate_site_blueprint(
         )
 
     payload_md5 = compute_md5(top_tools)
-    cache_key = {
-        "model": model_name,
-        "prompt_version": BLUEPRINT_PROMPT_VERSION,
-        "tools_md5": payload_md5,
-    }
-    cached = cache.get(cache_key)
-    if isinstance(cached, dict):
-        return SiteBlueprint.model_validate(cached), True
+    for m in dict.fromkeys([model_name, *config.GEMINI_FALLBACK_MODELS]):
+        cached = cache.get(
+            {
+                "model": m,
+                "prompt_version": BLUEPRINT_PROMPT_VERSION,
+                "tools_md5": payload_md5,
+            }
+        )
+        if isinstance(cached, dict):
+            blueprint = SiteBlueprint.model_validate(cached)
+            validate_blueprint_tools(blueprint, top_tools)
+            return blueprint, True
 
     prompt = build_blueprint_prompt(top_tools)
     api_key = gemini_api_key if gemini_api_key is not None else config.get_gemini_api_key()
@@ -206,12 +494,24 @@ def generate_site_blueprint(
         fallback_models=config.GEMINI_FALLBACK_MODELS,
     )
 
+    validate_blueprint_tools(blueprint, top_tools)
+
     cache.set(
-        cache_key,
+        {
+            "model": model_name,
+            "prompt_version": BLUEPRINT_PROMPT_VERSION,
+            "tools_md5": payload_md5,
+        },
         blueprint.model_dump(),
         metadata={"model": model_name, "prompt_version": BLUEPRINT_PROMPT_VERSION},
     )
     return blueprint, False
+
+
+def _fmt_opt_float(val: Any) -> str:
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return "unknown"
+    return f"{float(val):.1f}"
 
 
 def render_blueprint_markdown(
@@ -219,17 +519,19 @@ def render_blueprint_markdown(
     blueprint: SiteBlueprint,
     total_audited: int,
 ) -> str:
-    """Render ranked top BUILD tools + Gemini niche clusters into a clean Markdown blueprint."""
+    """Render ranked top BUILD tools + validated static-page hubs into Markdown."""
     lines: list[str] = [
         "# SEO Micro-Tool Portfolio & Site Blueprint",
         "",
         f"_Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} | "
         f"Audited candidates: {total_audited} | Blueprint tools: {len(top_df)}_",
         "",
-        "> **Metric Grounding Note:** All demand (`normalized_interest`, `avg_interest`, `trend_slope`) and competition "
-        "(`weak_serp_score`, top domains, Google widgets) signals come strictly from real HTTP responses "
-        "(Google Autocomplete, Google Trends 5-year US data normalized against each industry's benchmark, and Serper.dev top-5 SERPs). "
-        "No search volume or keyword difficulty metrics were fabricated.",
+        "> **Metric Grounding Note:** Demand metrics (`normalized_interest`, `cross_industry_interest`, "
+        "`avg_interest`, `trend_slope`) are computed from Google Trends 5-year US data (52w vs 52w, "
+        "benchmarked per industry and scaled to a shared anchor), and organic SERPs/widgets come from Serper.dev. "
+        "**Competition (`competition_score`) and intent/navigational flags are derived from Gemini model "
+        "classifications of each SERP result, not measured traffic or backlink difficulty.** "
+        "**`estimated_rpm_tier` is a configured business assumption per industry in `config.py`, not measured ad RPM.**",
         "",
         "## Executive Summary",
         "",
@@ -249,24 +551,24 @@ def render_blueprint_markdown(
         [
             "## Top Ranked BUILD Micro-Tools",
             "",
-            "| Rank | Keyword | Industry | Score | Verdict | Weak SERP | Norm Interest | 5y Raw Avg | Trend | RPM | Execution |",
-            "|---:|---|---|---:|---|---:|---:|---:|---|---|---|",
+            "| Rank | Keyword | Industry | Score | Comp | Norm Interest | Global Interest | Trend | RPM (Assumed) | Execution |",
+            "|---:|---|---|---:|---:|---:|---:|---|---|---|",
         ]
     )
 
     if top_df.empty:
-        lines.append("| — | _No BUILD-verdict tools available_ | — | — | — | — | — | — | — | — | — |")
+        lines.append("| — | _No BUILD-verdict tools available_ | — | — | — | — | — | — | — | — |")
     else:
         for _, row in top_df.iterrows():
-            norm_val = row.get("normalized_interest", row["avg_interest"])
-            industry_val = row.get("industry", "general")
             lines.append(
-                f"| {int(row['rank'])} | `{row['keyword']}` | {industry_val} | {row['composite_score']:.2f} | "
-                f"{row['verdict']} | {int(row['weak_serp_score'])}/10 | {norm_val:.1f} | "
-                f"{row['avg_interest']:.1f} | {row['trend_slope']} | {row['estimated_rpm_tier']} | {row['execution_type']} |"
+                f"| {int(row['rank'])} | `{row['keyword']}` | {row.get('industry', 'general')} | "
+                f"{row['composite_score']:.2f} | {float(row['competition_score']):.1f}/10 | "
+                f"{_fmt_opt_float(row.get('normalized_interest'))} | "
+                f"{_fmt_opt_float(row.get('cross_industry_interest'))} | "
+                f"{row['trend_slope']} | {row['estimated_rpm_tier']} | {row['execution_type']} |"
             )
 
-    lines.extend(["", "## Cohesive Niche Site Clusters", ""])
+    lines.extend(["", "## Cohesive Niche Site Clusters (Ad-Supported, Static Pages)", ""])
     if not blueprint.clusters:
         lines.append("_No clusters generated._")
     else:
@@ -277,18 +579,20 @@ def render_blueprint_markdown(
                     "",
                     f"- **Site Concept:** {cluster.site_concept}",
                     f"- **Target Audience:** {cluster.target_audience}",
-                    f"- **Primary RPM Tier:** {cluster.primary_rpm_tier}",
+                    f"- **Primary RPM Tier (Assumed):** {cluster.primary_rpm_tier}",
                     f"- **Monetization Strategy:** {cluster.monetization_strategy}",
                     f"- **Shared Architecture:** {cluster.shared_architecture}",
                     f"- **Internal Linking Strategy:** {cluster.internal_linking_strategy}",
                     "",
-                    "#### Included Micro-Tools",
+                    "#### Included Static Tool Pages",
                     "",
                 ]
             )
             for tool in cluster.tools:
+                url_part = f" `{tool.url_slug}`" if tool.url_slug else ""
+                title_part = f" | _{tool.page_title}_" if tool.page_title else ""
                 lines.append(
-                    f"- **{tool.tool_name}** (`{tool.keyword}` — _{tool.execution_type}_): "
+                    f"- **{tool.tool_name}** (`{tool.keyword}`{url_part}{title_part} — _{tool.execution_type}_): "
                     f"{tool.mvp_scope} **Differentiator:** {tool.differentiator}"
                 )
             lines.append("")
@@ -327,19 +631,28 @@ def run_cluster_and_export(
     gemini_api_key: str | None = None,
     genai_client_factory: Callable[[str], Any] = default_genai_client_factory,
 ) -> dict[str, Any]:
-    """Run Stage 4 Pandas ranking, CSV export, and Gemini multi-industry blueprint generation."""
+    """Run Stage 4 deduplication, ranking, CSV export, and validated blueprint generation.
+
+    Always preserves all industries in `winning_tools.csv` (even when `industry != 'all'`).
+    """
     in_file = Path(input_path or config.AUDITED_OPPORTUNITIES_PATH)
     csv_file = Path(csv_output_path or config.WINNING_TOOLS_CSV_PATH)
     md_file = Path(blueprint_output_path or config.SITE_BLUEPRINT_MD_PATH)
     blueprint_cache = DiskCache(Path(cache_dir or config.CACHE_DIR), namespace="blueprint")
 
-    opportunities = _load_audited_opportunities(in_file, industry=industry)
-    ranked_df = rank_opportunities_dataframe(opportunities)
+    # Load all industries from audited file so CSV preserves every industry cleanly.
+    all_opportunities = _load_audited_opportunities(in_file, industry="all")
+    ranked_df = rank_opportunities_dataframe(all_opportunities)
 
     csv_file.parent.mkdir(parents=True, exist_ok=True)
     ranked_df.to_csv(csv_file, index=False, encoding="utf-8")
 
-    build_df = ranked_df[ranked_df["verdict"] == "BUILD"]
+    scoped_df = (
+        ranked_df
+        if industry == "all"
+        else ranked_df[ranked_df["industry"] == industry].copy()
+    )
+    build_df = scoped_df[scoped_df["verdict"] == "BUILD"]
     top_df = build_df.head(top_n).copy()
     top_tools_payload = top_df.to_dict(orient="records")
     blueprint, blueprint_cached = generate_site_blueprint(
@@ -360,6 +673,8 @@ def run_cluster_and_export(
     return {
         "total_ranked": len(ranked_df),
         "total_build": len(build_df),
+        "total_low_demand": int((ranked_df["verdict"] == "LOW_DEMAND").sum()),
+        "total_unknown_demand": int((ranked_df["verdict"] == "UNKNOWN_DEMAND").sum()),
         "top_blueprint_count": len(top_df),
         "cluster_count": len(blueprint.clusters),
         "top_recommended_hub": blueprint.top_recommended_hub,

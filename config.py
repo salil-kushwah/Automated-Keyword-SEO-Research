@@ -26,10 +26,12 @@ WAVE2_AUDITED_OPPORTUNITIES_PATH = DATA_DIR / "3_wave2_audited_opportunities.jso
 WINNING_TOOLS_CSV_PATH = OUTPUT_DIR / "winning_tools.csv"
 SITE_BLUEPRINT_MD_PATH = OUTPUT_DIR / "site_blueprint.md"
 
-# Stage 1: Multi-industry discovery niches & per-industry Trends benchmarks
+# Stage 1: Multi-industry discovery niches, per-industry Trends benchmarks,
+# and configured RPM assumptions (business heuristic per industry, NOT measured ad RPM).
 INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
     "dev_ai": {
         "benchmark": "regex tester",
+        "rpm_tier": "High",
         "seeds": [
             "llm token",
             "jwt",
@@ -43,6 +45,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
     },
     "infra_dns": {
         "benchmark": "dns lookup",
+        "rpm_tier": "High",
         "seeds": [
             "dmarc",
             "spf record",
@@ -55,7 +58,8 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
     "fintech_freelance": {
-        "benchmark": "stripe fee calculator",
+        "benchmark": "paypal fee calculator",
+        "rpm_tier": "High",
         "seeds": [
             "stripe fee",
             "paypal fee",
@@ -68,7 +72,8 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
     "ecommerce_shipping": {
-        "benchmark": "etsy fee calculator",
+        "benchmark": "paypal fee calculator",
+        "rpm_tier": "High",
         "seeds": [
             "etsy fee",
             "shopify profit",
@@ -82,6 +87,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
     },
     "realestate_finance": {
         "benchmark": "cap rate calculator",
+        "rpm_tier": "High",
         "seeds": [
             "cap rate",
             "dscr loan",
@@ -95,6 +101,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
     },
     "marketing_seo": {
         "benchmark": "utm builder",
+        "rpm_tier": "High",
         "seeds": [
             "utm builder",
             "ab test significance",
@@ -108,6 +115,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
     },
     "trades_diy": {
         "benchmark": "concrete calculator",
+        "rpm_tier": "Medium",
         "seeds": [
             "concrete yard",
             "tile grout",
@@ -121,6 +129,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
     },
     "design_3dprint": {
         "benchmark": "aspect ratio calculator",
+        "rpm_tier": "Medium",
         "seeds": [
             "filament cost",
             "print dpi",
@@ -133,7 +142,8 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
     "audio_video": {
-        "benchmark": "bpm to ms",
+        "benchmark": "paypal fee calculator",
+        "rpm_tier": "Low",
         "seeds": [
             "bpm to ms",
             "delay time",
@@ -197,33 +207,139 @@ AUTOCOMPLETE_HL = "en"
 AUTOCOMPLETE_TIMEOUT_SEC = 10
 AUTOCOMPLETE_DELAY_SEC = 0.5
 
-# Stage 2: Google Trends demand & trend filtering
+# Stage 2: Google Trends demand & 52w-vs-52w trend filtering
 TRENDS_TIMEFRAME = "today 5-y"
 TRENDS_GEO = "US"
 TRENDS_HL = "en-US"
 TRENDS_TZ = 360
 TRENDS_BATCH_SIZE = 4
 DEFAULT_TRENDS_BENCHMARK = "regex tester"
+TRENDS_GLOBAL_ANCHOR = "regex tester"
+TRENDS_MIN_RELIABLE_ANCHOR_AVG = 10.0
+TRENDS_ANCHOR_BRIDGE_TERMS: list[str] = [
+    "paypal fee calculator",
+    "json formatter",
+    "percentage calculator",
+    "loan calculator",
+]
 TRENDS_DELAY_SEC = 2.0
 TRENDS_MAX_RETRIES = 4
 TRENDS_BACKOFF_BASE_SEC = 4.0
-# Keep real long-tail demand relative to each industry's mid-volume benchmark while dropping dead 0.0 queries.
 MIN_AVG_INTEREST = 0.01
+MIN_BUILD_INTEREST = 5.0
 TRENDS_RESCUE_PASSES = 1
 TRENDS_MASKED_SIBLING_PEAK = 75.0
-TREND_SLOPE_GROWTH_THRESHOLD = 0.05
-TREND_SLOPE_DECLINE_THRESHOLD = -0.05
+TREND_RECENT_WEEKS = 52
+TREND_PREV_WEEKS = 52
+TREND_MIN_NONZERO_WEEKS = 26
+TREND_SLOPE_CHANGE_THRESHOLD = 0.20
 
 # Stage 3: Serper.dev + Gemini SERP audit
 SERPER_URL = "https://google.serper.dev/search"
 SERPER_GL = "us"
-SERPER_NUM_RESULTS = 5
+SERPER_NUM_RESULTS = 10
 SERPER_TIMEOUT_SEC = 15
 MAX_SERP_CANDIDATES_PER_INDUSTRY = 25
-# Use gemini-3.5-flash-lite (gemini-2.5-flash returns 404 NOT_FOUND for new API keys)
+# Use gemini-3.5-flash-lite with automatic daily-quota fallback.
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODELS: list[str] = ["gemini-3.1-flash-lite", "gemini-3.5-flash"]
 GEMINI_DELAY_SEC = 4.0
+
+# Manual navigational classification override list
+NAVIGATIONAL_FORCE_SKIP: set[str] = {
+    "cargo planner",
+    "wise price calculator",
+    "rent vs buy calculator nyt",
+}
+
+# Deterministic competition scoring weights by SERP result category (Item 3 & 12)
+CATEGORY_WEAKNESS_WEIGHTS: dict[str, float] = {
+    "forum": 10.0,
+    "article": 7.5,
+    "other": 6.0,
+    "app_store": 5.5,
+    "small_site_tool": 5.0,
+    "official_page": 2.5,
+    "big_site_tool": 1.0,
+}
+
+# Major incumbent calculator, utility, dev-doc, and corporate tool domains.
+# Any dedicated tool on these domains is scored as `big_site_tool` (1.0), not `small_site_tool` (5.0).
+BIG_TOOL_DOMAINS: set[str] = {
+    "omnicalculator.com",
+    "calculatorsoup.com",
+    "calculator.net",
+    "rapidtables.com",
+    "convertunits.com",
+    "unitconverters.net",
+    "inchcalculator.com",
+    "desmos.com",
+    "wolframalpha.com",
+    "timeanddate.com",
+    "canva.com",
+    "adobe.com",
+    "ilovepdf.com",
+    "smallpdf.com",
+    "w3schools.com",
+    "developer.mozilla.org",
+    "mozilla.org",
+    "geeksforgeeks.org",
+    "learn.microsoft.com",
+    "developers.google.com",
+    "google.com",
+    "regex101.com",
+    "regexr.com",
+    "jsonlint.com",
+    "jwt.io",
+    "mxtoolbox.com",
+    "dnschecker.org",
+    "whatsmydns.net",
+    "ssllabs.com",
+    "crontab.guru",
+    "easydmarc.com",
+    "dmarcian.com",
+    "powerdmarc.com",
+    "freeformatter.com",
+    "cloudflare.com",
+    "stripe.com",
+    "paypal.com",
+    "shopify.com",
+    "wise.com",
+    "etsy.com",
+    "ebay.com",
+    "amazon.com",
+    "nerdwallet.com",
+    "bankrate.com",
+    "smartasset.com",
+    "zillow.com",
+    "nytimes.com",
+    "investopedia.com",
+    "irs.gov",
+    "hrblock.com",
+    "usps.com",
+    "fedex.com",
+    "ups.com",
+    "hubspot.com",
+    "semrush.com",
+    "ahrefs.com",
+    "moz.com",
+    "mailchimp.com",
+    "zapier.com",
+    "homedepot.com",
+    "lowes.com",
+    "webaim.org",
+    "w3.org",
+}
+
+
+def is_big_tool_domain(domain: str) -> bool:
+    """Return True if `domain` (or a subdomain) belongs to `BIG_TOOL_DOMAINS`."""
+    clean = domain.strip().lower().split(":")[0]
+    if clean.startswith("www."):
+        clean = clean[4:]
+    if not clean:
+        return False
+    return any(clean == d or clean.endswith(f".{d}") for d in BIG_TOOL_DOMAINS)
 
 # Stage 3b: Competitor sitemap miner
 MAX_SITEMAP_DOMAINS = 25
@@ -343,26 +459,21 @@ SITEMAP_NON_TOOL_SLUGS: set[str] = {
     "tr",
 }
 
-# Stage 4: Deterministic ranking & blueprint clustering
+# Stage 4: Deterministic ranking (45 competition + 45 BUILD percentile demand + 5 trend + 5 RPM = 100 max)
 TOP_BLUEPRINT_COUNT = 30
-SCORE_WEIGHT_WEAK_SERP = 0.75
-SCORE_WEIGHT_DEMAND = 0.10
-TREND_BONUSES: dict[str, float] = {
-    "growing": 10.0,
-    "stable": 4.0,
-    "declining": -8.0,
+COMPETITION_MAX_POINTS = 45.0
+DEMAND_MAX_POINTS = 45.0
+TREND_POINTS: dict[str, float] = {
+    "growing": 5.0,
+    "stable": 2.5,
+    "declining": 0.0,
+    "unknown": 0.0,
 }
-RPM_BONUSES: dict[str, float] = {
-    "High": 12.0,
-    "Medium": 6.0,
+RPM_POINTS: dict[str, float] = {
+    "High": 5.0,
+    "Medium": 2.5,
     "Low": 0.0,
 }
-EXECUTION_BONUSES: dict[str, float] = {
-    "Client-Side": 5.0,
-    "Oracle-Backend": 0.0,
-}
-WIDGET_BLOCK_PENALTY = -35.0
-SKIP_VERDICT_PENALTY = -40.0
 
 
 def get_selected_industries(industry: str = "all") -> list[str]:
@@ -381,6 +492,13 @@ def get_industry_benchmark(industry: str | None) -> str:
     if industry and industry in INDUSTRY_CONFIGS:
         return str(INDUSTRY_CONFIGS[industry]["benchmark"])
     return DEFAULT_TRENDS_BENCHMARK
+
+
+def get_industry_rpm_tier(industry: str | None) -> str:
+    """Return the configured RPM assumption tier for `industry`."""
+    if industry and industry in INDUSTRY_CONFIGS:
+        return str(INDUSTRY_CONFIGS[industry].get("rpm_tier", "Low"))
+    return "Low"
 
 
 def get_serper_api_key() -> str:

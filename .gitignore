@@ -8,7 +8,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
-# Pipeline data & outputs
+# Pipeline data, outputs, and backups
 data/
 output/
+backups/
 

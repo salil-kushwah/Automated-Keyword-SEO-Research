@@ -15,7 +15,8 @@ import requests
 
 import config
 from utils.cache import DiskCache
-from utils.filters import is_skipped_domain, matches_blocklist
+from utils.filters import has_stale_year, is_skipped_domain, matches_blocklist
+from utils.storage import atomic_write_json, upsert_records
 
 _DATE_ARCHIVE_RE = re.compile(r"/(?:19|20)\d{2}/\d{2}/")
 _LONG_NUMERIC_ID_RE = re.compile(r"\b\d{4,}\b")
@@ -158,7 +159,7 @@ def slug_url_to_keyword(url: str) -> str | None:
         return None
     if _LONG_NUMERIC_ID_RE.search(keyword) or _NON_ENGLISH_STOP_RE.search(keyword):
         return None
-    if matches_blocklist(keyword):
+    if matches_blocklist(keyword) or has_stale_year(keyword):
         return None
     return keyword
 
@@ -298,6 +299,11 @@ def run_sitemap_miner(
         if len(mined_keywords) >= max_keywords:
             break
 
+    merged_keywords = upsert_records(
+        out_file,
+        list_key="keywords",
+        new_records=mined_keywords,
+    )
     payload: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "industry_filter": industry,
@@ -305,10 +311,9 @@ def run_sitemap_miner(
         "domains_skipped_blocklist": skipped_domains_count,
         "cache_hits": cache_hits,
         "network_calls": network_calls,
-        "total_keywords": len(mined_keywords),
-        "keywords": mined_keywords,
+        "total_keywords": len(merged_keywords),
+        "keywords": merged_keywords,
     }
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(out_file, payload)
     return payload
 

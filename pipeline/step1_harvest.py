@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -14,7 +13,8 @@ import requests
 
 import config
 from utils.cache import DiskCache
-from utils.filters import matches_blocklist
+from utils.filters import has_stale_year, matches_blocklist
+from utils.storage import atomic_write_json, merge_industry_records
 
 
 def build_seed_queries(
@@ -67,6 +67,15 @@ def build_seed_queries(
     return queries
 
 
+def make_autocomplete_cache_key(
+    query: str,
+    gl: str = config.AUTOCOMPLETE_GL,
+    hl: str = config.AUTOCOMPLETE_HL,
+) -> dict[str, str]:
+    """Create locale-aware cache key for Google Autocomplete requests."""
+    return {"q": query, "gl": gl.lower(), "hl": hl.lower()}
+
+
 def parse_autocomplete_xml(xml_text: str) -> list[str]:
     """Parse `<suggestion data="..."/>` elements from Google Autocomplete XML."""
     if not xml_text or not xml_text.strip():
@@ -84,27 +93,52 @@ def parse_autocomplete_xml(xml_text: str) -> list[str]:
     return suggestions
 
 
+def _decode_cached_autocomplete(cached: Any) -> list[str] | None:
+    if isinstance(cached, str):
+        return parse_autocomplete_xml(cached)
+    if isinstance(cached, dict) and isinstance(cached.get("xml"), str):
+        return parse_autocomplete_xml(cached["xml"])
+    if isinstance(cached, list):
+        return [str(item).strip().lower() for item in cached if str(item).strip()]
+    return None
+
+
+def get_cached_autocomplete(
+    query: str,
+    cache: DiskCache,
+    gl: str = config.AUTOCOMPLETE_GL,
+    hl: str = config.AUTOCOMPLETE_HL,
+) -> list[str] | None:
+    """Lookup Autocomplete cache by `(q, gl, hl)` with legacy US/en bare-string fallback."""
+    structured = make_autocomplete_cache_key(query, gl=gl, hl=hl)
+    cached = cache.get(structured)
+    if cached is not None:
+        return _decode_cached_autocomplete(cached)
+    if gl.lower() == "us" and hl.lower() == "en":
+        legacy = cache.get(query)
+        if legacy is not None:
+            return _decode_cached_autocomplete(legacy)
+    return None
+
+
 def fetch_autocomplete_suggestions(
     query: str,
     cache: DiskCache,
     session: requests.Session | None = None,
     delay_sec: float = config.AUTOCOMPLETE_DELAY_SEC,
+    gl: str = config.AUTOCOMPLETE_GL,
+    hl: str = config.AUTOCOMPLETE_HL,
 ) -> tuple[list[str], bool]:
-    """Fetch Google Autocomplete suggestions for `query`, using MD5 disk cache."""
-    cached = cache.get(query)
-    if cached is not None:
-        if isinstance(cached, str):
-            return parse_autocomplete_xml(cached), True
-        if isinstance(cached, dict) and isinstance(cached.get("xml"), str):
-            return parse_autocomplete_xml(cached["xml"]), True
-        if isinstance(cached, list):
-            return [str(item).strip().lower() for item in cached if str(item).strip()], True
+    """Fetch Google Autocomplete suggestions for `query`, using locale-aware MD5 cache."""
+    cached_suggestions = get_cached_autocomplete(query, cache=cache, gl=gl, hl=hl)
+    if cached_suggestions is not None:
+        return cached_suggestions, True
 
     http = session or requests.Session()
     params = {
         "output": "toolbar",
-        "gl": config.AUTOCOMPLETE_GL,
-        "hl": config.AUTOCOMPLETE_HL,
+        "gl": gl,
+        "hl": hl,
         "q": query,
     }
     response = http.get(
@@ -116,9 +150,9 @@ def fetch_autocomplete_suggestions(
     xml_text = response.text
     suggestions = parse_autocomplete_xml(xml_text)
     cache.set(
-        query,
+        make_autocomplete_cache_key(query, gl=gl, hl=hl),
         {"xml": xml_text, "suggestions": suggestions},
-        metadata={"endpoint": config.AUTOCOMPLETE_URL, "gl": config.AUTOCOMPLETE_GL},
+        metadata={"endpoint": config.AUTOCOMPLETE_URL, "gl": gl, "hl": hl},
     )
     if delay_sec > 0:
         time.sleep(delay_sec)
@@ -134,14 +168,14 @@ def _record_suggestions(
     seed_top_hits: dict[tuple[str, str], list[str]],
     hop: int,
 ) -> None:
-    """Filter suggestions with pre-SERP blocklist and merge into `dedup`."""
+    """Filter suggestions with pre-SERP blocklist + stale-year check and merge into `dedup`."""
     query = item["query"]
     industry = item["industry"]
     seed = item["seed"]
     modifier = item["modifier"]
 
     for suggestion in suggestions:
-        if matches_blocklist(suggestion):
+        if matches_blocklist(suggestion) or has_stale_year(suggestion):
             blocked_seen.add(suggestion)
             continue
 
@@ -202,7 +236,7 @@ def run_harvest(
     session: requests.Session | None = None,
     delay_sec: float = config.AUTOCOMPLETE_DELAY_SEC,
 ) -> dict[str, Any]:
-    """Run Stage 1 multi-industry harvesting, junk filtering, and optional 2nd-hop deep pass."""
+    """Run Stage 1 harvesting, preserving non-selected industries on partial runs."""
     out_file = Path(output_path or config.RAW_KEYWORDS_PATH)
     cache = DiskCache(Path(cache_dir or config.CACHE_DIR), namespace="autocomplete")
     seed_queries = build_seed_queries(industry=industry, seeds=seeds, modifiers=modifiers)
@@ -265,10 +299,17 @@ def run_harvest(
                 hop=2,
             )
 
-    keywords = sorted(dedup.values(), key=lambda row: (row["industry"], row["keyword"]))
+    new_keywords = list(dedup.values())
+    merged_keywords = merge_industry_records(
+        out_file,
+        list_key="keywords",
+        new_records=new_keywords,
+        industry=industry,
+    )
+    keywords = sorted(merged_keywords, key=lambda row: (str(row.get("industry") or "general"), row["keyword"]))
     by_industry: dict[str, int] = defaultdict(int)
     for row in keywords:
-        by_industry[row["industry"]] += 1
+        by_industry[str(row.get("industry") or "general")] += 1
 
     payload: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -284,6 +325,5 @@ def run_harvest(
         "keywords": keywords,
     }
 
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(out_file, payload)
     return payload

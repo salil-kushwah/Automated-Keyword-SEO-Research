@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Any
 
 import config
-from pipeline.step1_harvest import build_seed_queries, run_harvest
+from pipeline.step1_harvest import build_seed_queries, get_cached_autocomplete, run_harvest
 from pipeline.step2_trends import (
+    _read_trends_cache_entry,
     chunk_keywords,
     group_keywords_by_industry,
     load_raw_keywords,
@@ -23,6 +24,7 @@ from pipeline.step3_serp_audit import (
     SERP_AUDIT_PROMPT_VERSION,
     _load_trend_candidates,
     extract_serp_summary,
+    get_cached_serp,
     run_serp_audit,
 )
 from pipeline.step3b_sitemap_miner import collect_sitemap_candidate_domains, run_sitemap_miner
@@ -219,12 +221,16 @@ def run_dry_run(
     if "1" in steps:
         ac_cache = DiskCache(config.CACHE_DIR, namespace="autocomplete")
         seed_queries = build_seed_queries(industry=industry)
-        ac_hits = sum(1 for q in seed_queries if ac_cache.has(q["query"]))
+        ac_hits = sum(
+            1 for q in seed_queries if get_cached_autocomplete(q["query"], ac_cache) is not None
+        )
         ac_misses = len(seed_queries) - ac_hits
         per_ind_queries: dict[str, dict[str, int]] = {}
         for ind_key in industries:
             ind_qs = [q for q in seed_queries if q["industry"] == ind_key]
-            ind_hits = sum(1 for q in ind_qs if ac_cache.has(q["query"]))
+            ind_hits = sum(
+                1 for q in ind_qs if get_cached_autocomplete(q["query"], ac_cache) is not None
+            )
             per_ind_queries[ind_key] = {
                 "queries": len(ind_qs),
                 "cached": ind_hits,
@@ -261,9 +267,11 @@ def run_dry_run(
                 tr_hits += sum(
                     1
                     for b in batches
-                    if tr_cache.has(
-                        make_batch_cache_key([x["keyword"] for x in b], benchmark_keyword=bench)
-                    )
+                    if _read_trends_cache_entry(
+                        tr_cache,
+                        make_batch_cache_key([x["keyword"] for x in b], benchmark_keyword=bench),
+                    )[0]
+                    is not None
                 )
             tr_misses = total_batches - tr_hits
             report["stages"]["step2"] = {
@@ -297,17 +305,22 @@ def run_dry_run(
             for item in candidates:
                 per_ind_counts[str(item.get("industry") or "general")] += 1
                 kw = item["keyword"]
-                cached_serp = serper_cache.get(kw)
-                if isinstance(cached_serp, dict):
+                cached_serp = get_cached_serp(kw, serper_cache)
+                if cached_serp is not None:
                     serper_hits += 1
                     serp_summary = extract_serp_summary(cached_serp)
-                    gemini_key = {
-                        "keyword": kw,
-                        "model": config.GEMINI_MODEL,
-                        "prompt_version": SERP_AUDIT_PROMPT_VERSION,
-                        "serp_md5": compute_md5(serp_summary),
-                    }
-                    if gemini_cache.has(gemini_key):
+                    serp_md5 = compute_md5(serp_summary)
+                    if any(
+                        gemini_cache.has(
+                            {
+                                "keyword": kw,
+                                "model": m,
+                                "prompt_version": SERP_AUDIT_PROMPT_VERSION,
+                                "serp_md5": serp_md5,
+                            }
+                        )
+                        for m in dict.fromkeys([config.GEMINI_MODEL, *config.GEMINI_FALLBACK_MODELS])
+                    ):
                         gemini_hits += 1
             serper_misses = len(candidates) - serper_hits
             gemini_misses = len(candidates) - gemini_hits
@@ -367,19 +380,23 @@ def run_dry_run(
     if "4" in steps:
         bp_cache = DiskCache(config.CACHE_DIR, namespace="blueprint")
         if config.AUDITED_OPPORTUNITIES_PATH.exists():
-            opps = _load_audited_opportunities(config.AUDITED_OPPORTUNITIES_PATH, industry=industry)
+            opps = _load_audited_opportunities(config.AUDITED_OPPORTUNITIES_PATH, industry="all")
             ranked_df = rank_opportunities_dataframe(opps)
-            build_df = ranked_df[ranked_df["verdict"] == "BUILD"]
+            scoped_df = ranked_df if industry == "all" else ranked_df[ranked_df["industry"] == industry]
+            build_df = scoped_df[scoped_df["verdict"] == "BUILD"]
             top_tools = build_df.head(config.TOP_BLUEPRINT_COUNT).to_dict(orient="records")
             bp_cached = (
                 True
                 if not top_tools
-                else bp_cache.has(
-                    {
-                        "model": config.GEMINI_MODEL,
-                        "prompt_version": BLUEPRINT_PROMPT_VERSION,
-                        "tools_md5": compute_md5(top_tools),
-                    }
+                else any(
+                    bp_cache.has(
+                        {
+                            "model": m,
+                            "prompt_version": BLUEPRINT_PROMPT_VERSION,
+                            "tools_md5": compute_md5(top_tools),
+                        }
+                    )
+                    for m in dict.fromkeys([config.GEMINI_MODEL, *config.GEMINI_FALLBACK_MODELS])
                 )
             )
             report["stages"]["step4"] = {

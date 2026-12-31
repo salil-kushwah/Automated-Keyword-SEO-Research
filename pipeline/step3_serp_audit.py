@@ -1,4 +1,4 @@
-"""Stage 3: Per-industry Serper.dev top-5 SERP fetcher, relatedSearches miner, and Gemini audit."""
+"""Stage 3: Per-industry Serper.dev SERP fetcher, relatedSearches miner, and Gemini v3 classifier."""
 
 from __future__ import annotations
 
@@ -15,33 +15,106 @@ from pydantic import BaseModel, Field
 
 import config
 from utils.cache import DiskCache, compute_md5
-from utils.filters import matches_blocklist
+from utils.filters import has_stale_year, matches_blocklist
 from utils.llm import default_genai_client_factory, generate_structured_json
+from utils.storage import atomic_write_json, upsert_records
 
-SERP_AUDIT_PROMPT_VERSION = "v2"
+SERP_AUDIT_PROMPT_VERSION = "v4"
+
+ResultCategory = Literal[
+    "big_site_tool",
+    "small_site_tool",
+    "article",
+    "forum",
+    "official_page",
+    "app_store",
+    "other",
+]
+
+
+class SerpResultClassification(BaseModel):
+    """Per-SERP-result classification assigned by Gemini."""
+
+    position: int
+    domain: str
+    category: ResultCategory
 
 
 class SerpAuditResult(BaseModel):
-    """Exact Pydantic structured output schema returned by Gemini SERP audit."""
+    """Structured SERP classification output returned by Gemini v3 audit."""
 
     keyword: str
     has_clear_tool_intent: bool
+    is_navigational: bool
     google_widget_blocks_clicks: bool
-    weak_serp_score: int = Field(ge=1, le=10)
+    answered_by_one_line_fact: bool
+    result_classifications: list[SerpResultClassification]
     weakness_reasons: list[str]
-    estimated_rpm_tier: Literal["High", "Medium", "Low"]
     execution_type: Literal["Client-Side", "Oracle-Backend"]
     verdict: Literal["BUILD", "SKIP"]
 
 
-def extract_serp_summary(serper_payload: dict[str, Any]) -> dict[str, Any]:
-    """Extract top-5 organic results plus AnswerBox / KnowledgeGraph flags."""
+def compute_competition_score(
+    classifications: list[SerpResultClassification | dict[str, Any]],
+) -> float:
+    """Compute a deterministic 0-10 competition weakness score from result categories.
+
+    Higher score = weaker competition (easier to outrank with a dedicated micro-tool).
+    Top organic ranks carry higher weight (`max(1, 6 - pos)` for ranks 1-5, `1` for 6-10).
+    """
+    if not classifications:
+        return 0.0
+
+    weighted_sum = 0.0
+    total_weight = 0.0
+    for item in classifications:
+        pos = int(item.position if isinstance(item, SerpResultClassification) else item.get("position", 5))
+        cat = str(item.category if isinstance(item, SerpResultClassification) else item.get("category", "other"))
+        rank_weight = float(max(1, 6 - pos))
+        cat_score = float(config.CATEGORY_WEAKNESS_WEIGHTS.get(cat, 5.0))
+        weighted_sum += rank_weight * cat_score
+        total_weight += rank_weight
+
+    if total_weight <= 0:
+        return 0.0
+    return round(weighted_sum / total_weight, 2)
+
+
+def make_serper_cache_key(
+    keyword: str,
+    gl: str = config.SERPER_GL,
+) -> dict[str, str]:
+    """Create country-aware cache key for Serper without invalidating `num=5` caches."""
+    return {"q": keyword, "gl": gl.lower()}
+
+
+def get_cached_serp(
+    keyword: str,
+    cache: DiskCache,
+    gl: str = config.SERPER_GL,
+) -> dict[str, Any] | None:
+    """Lookup Serper cache by `(q, gl)` with legacy US bare-string fallback."""
+    structured = cache.get(make_serper_cache_key(keyword, gl=gl))
+    if isinstance(structured, dict):
+        return structured
+    if gl.lower() == "us":
+        legacy = cache.get(keyword)
+        if isinstance(legacy, dict):
+            return legacy
+    return None
+
+
+def extract_serp_summary(
+    serper_payload: dict[str, Any],
+    max_results: int = config.SERPER_NUM_RESULTS,
+) -> dict[str, Any]:
+    """Extract top organic results (up to `max_results`) plus AnswerBox / KnowledgeGraph flags."""
     organic_raw = serper_payload.get("organic", []) or []
-    organic_top5: list[dict[str, Any]] = []
-    for idx, item in enumerate(organic_raw[: config.SERPER_NUM_RESULTS], start=1):
+    organic_top: list[dict[str, Any]] = []
+    for idx, item in enumerate(organic_raw[:max_results], start=1):
         link = str(item.get("link") or "")
         domain = urlparse(link).netloc.lower()
-        organic_top5.append(
+        organic_top.append(
             {
                 "position": int(item.get("position") or idx),
                 "title": str(item.get("title") or ""),
@@ -57,7 +130,7 @@ def extract_serp_summary(serper_payload: dict[str, Any]) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "has_answer_box": bool(answer_box),
         "has_knowledge_graph": bool(knowledge_graph),
-        "organic_results": organic_top5,
+        "organic_results": organic_top,
     }
     if isinstance(answer_box, dict) and answer_box:
         summary["answer_box"] = {
@@ -108,10 +181,12 @@ def fetch_serper_serp(
     cache: DiskCache,
     serper_api_key: str | None = None,
     session: requests.Session | None = None,
+    gl: str = config.SERPER_GL,
+    num_results: int = config.SERPER_NUM_RESULTS,
 ) -> tuple[dict[str, Any], bool]:
-    """Fetch top-5 US SERP from Serper.dev using MD5 disk cache."""
-    cached = cache.get(keyword)
-    if isinstance(cached, dict):
+    """Fetch SERP from Serper.dev using country-aware MD5 cache."""
+    cached = get_cached_serp(keyword, cache=cache, gl=gl)
+    if cached is not None:
         return cached, True
 
     api_key = (serper_api_key if serper_api_key is not None else config.get_serper_api_key()).strip()
@@ -127,8 +202,8 @@ def fetch_serper_serp(
     }
     payload = {
         "q": keyword,
-        "gl": config.SERPER_GL,
-        "num": config.SERPER_NUM_RESULTS,
+        "gl": gl,
+        "num": num_results,
     }
     response = http.post(
         config.SERPER_URL,
@@ -139,37 +214,144 @@ def fetch_serper_serp(
     response.raise_for_status()
     data = response.json()
     cache.set(
-        keyword,
+        make_serper_cache_key(keyword, gl=gl),
         data,
-        metadata={"endpoint": config.SERPER_URL, "gl": config.SERPER_GL, "num": config.SERPER_NUM_RESULTS},
+        metadata={"endpoint": config.SERPER_URL, "gl": gl, "num": num_results},
     )
     return data, False
 
 
 def build_serp_audit_prompt(keyword: str, serp_summary: dict[str, Any]) -> str:
-    """Build strict anti-hallucination SERP audit prompt for Gemini."""
+    """Build strict anti-hallucination SERP classification prompt for Gemini v4."""
     serp_json = json.dumps(serp_summary, indent=2, ensure_ascii=False)
+    sample_big = ", ".join(sorted(config.BIG_TOOL_DOMAINS)[:15])
     return (
         "You are an SEO micro-tool opportunity auditor.\n"
         "Evaluate ONLY the real Google SERP JSON provided below.\n"
         "STRICT RULES:\n"
-        "1. Do NOT invent or mention any search volume numbers or keyword difficulty numbers.\n"
-        "2. Base weak_serp_score (1-10, where 10 = weakest competition / easiest to outrank with a fast micro-tool) "
-        "strictly on observed competitors: Reddit/Quora/forum threads, generic blog posts/listicles instead of dedicated interactive tools, "
-        "outdated sites, or mismatched intent.\n"
-        "3. Set has_clear_tool_intent=false and force verdict='SKIP' if ANY of the following apply:\n"
-        "   a) The query is a troubleshooting, error, or review query (e.g., 'not uploading', 'review', 'fix').\n"
-        "   b) The query is a homonym unrelated to web utilities (e.g., 'ssl tax rate', 'geometric/normal/binomial pdf' statistics).\n"
-        "   c) The SERP is dominated by mobile app stores (Google Play / Apple App Store) for a native phone app rather than a web tool.\n"
-        "4. Set google_widget_blocks_clicks=true if has_answer_box or has_knowledge_graph directly satisfies the user's need on Google itself "
-        "(making a standalone site unlikely to earn clicks).\n"
-        "5. Classify estimated_rpm_tier ('High', 'Medium', 'Low') from commercial/B2B/developer/fintech intent in the query and SERP.\n"
-        "6. Classify execution_type as 'Client-Side' if a browser JS/WASM tool can perform the task locally (especially 'without upload' privacy tools), "
-        "or 'Oracle-Backend' if server-side compute, external network lookups (DNS/SSL), or heavy processing is required.\n"
-        "7. Set verdict='BUILD' only if has_clear_tool_intent is true, google_widget_blocks_clicks is false, and a micro-tool can realistically compete; otherwise 'SKIP'.\n\n"
+        "1. Do NOT invent search volume, keyword difficulty, or numeric competition scores.\n"
+        "2. Classify EVERY organic result in `result_classifications` using one exact category:\n"
+        f"   - 'big_site_tool': interactive tool on a major authority/incumbent portal (e.g., {sample_big}, etc.)\n"
+        "   - 'small_site_tool': interactive tool on a small independent, hobby, or niche single-purpose site\n"
+        "   - 'article': blog post, guide, tutorial, documentation, or listicle\n"
+        "   - 'forum': Reddit, Quora, StackOverflow, or community thread\n"
+        "   - 'official_page': official brand/platform/government homepage, login, pricing, or product landing page\n"
+        "   - 'app_store': Google Play, Apple App Store, Microsoft Store, Chrome Web Store\n"
+        "   - 'other': directory, video, shopping listing, or unrelated page\n"
+        "3. Set has_clear_tool_intent=false and verdict='SKIP' if:\n"
+        "   a) The query is troubleshooting, error, review, or info-only ('not uploading', 'review', 'fix', 'examples').\n"
+        "   b) The query is an unrelated homonym (e.g., 'ssl tax rate', 'binomial pdf').\n"
+        "   c) The SERP is dominated by mobile/desktop app stores for a native app rather than a web tool.\n"
+        "4. Set is_navigational=true and verdict='SKIP' ONLY when users want ONE specific website, SaaS product, "
+        "or publisher's branded tool (e.g., 'cargo planner', 'wise price calculator', 'rent vs buy calculator nyt').\n"
+        "   Generic utility queries (e.g., 'freelance hourly rate') and third-party ecosystem/fee calculators "
+        "(e.g., 'stripe fee calculator', 'paypal fee check', 'fiverr fees') are NOT navigational (set "
+        "is_navigational=false), even if an official brand page or exact-match generic domain appears.\n"
+        "5. Set answered_by_one_line_fact=true and verdict='SKIP' if the query is answered by a simple one-line fact, "
+        "definition, or single static number (e.g., 'how much is a board foot' definition).\n"
+        "6. Set google_widget_blocks_clicks=true and verdict='SKIP' if has_answer_box or has_knowledge_graph satisfies "
+        "the query directly on Google.\n"
+        "7. Classify execution_type as 'Client-Side' (pure browser JS/WASM) or 'Oracle-Backend' (DNS/SSL/API server needed).\n"
+        "8. Set verdict='BUILD' only if has_clear_tool_intent is true, is_navigational is false, answered_by_one_line_fact "
+        "is false, google_widget_blocks_clicks is false, and a micro-tool can realistically compete; else 'SKIP'.\n\n"
         f"Target keyword: {keyword}\n"
         f"SERP JSON:\n{serp_json}\n"
     )
+
+
+def apply_audit_guardrails(
+    audit: SerpAuditResult,
+    keyword: str,
+) -> SerpAuditResult:
+    """Apply big-domain classification upgrades, navigational force-skips, and stale-year invariants."""
+    kw_lower = keyword.strip().lower()
+    is_nav = audit.is_navigational
+    verdict = audit.verdict
+
+    upgraded_classes = [
+        item.model_copy(update={"category": "big_site_tool"})
+        if item.category == "small_site_tool" and config.is_big_tool_domain(item.domain)
+        else item
+        for item in audit.result_classifications
+    ]
+
+    if kw_lower in config.NAVIGATIONAL_FORCE_SKIP:
+        is_nav = True
+        verdict = "SKIP"
+
+    if (
+        has_stale_year(keyword)
+        or not audit.has_clear_tool_intent
+        or is_nav
+        or audit.google_widget_blocks_clicks
+        or audit.answered_by_one_line_fact
+    ):
+        verdict = "SKIP"
+
+    return audit.model_copy(
+        update={
+            "keyword": keyword,
+            "is_navigational": is_nav,
+            "result_classifications": upgraded_classes,
+            "verdict": verdict,
+        }
+    )
+
+
+def _audit_serp_with_gemini_raw(
+    keyword: str,
+    serp_summary: dict[str, Any],
+    cache: DiskCache,
+    gemini_api_key: str | None = None,
+    client: Any | None = None,
+    client_factory: Callable[[str], Any] = default_genai_client_factory,
+    model_name: str = config.GEMINI_MODEL,
+    fallback_models: list[str] | None = None,
+    exhausted_models: set[str] | None = None,
+) -> tuple[SerpAuditResult, SerpAuditResult, bool, Any | None]:
+    """Audit extracted SERP data via Gemini v4 and return `(raw_audit, guarded_audit, cached, client)`."""
+    serp_md5 = compute_md5(serp_summary)
+    fallbacks = list(fallback_models if fallback_models is not None else config.GEMINI_FALLBACK_MODELS)
+    for m in dict.fromkeys([model_name, *fallbacks]):
+        cached = cache.get(
+            {
+                "keyword": keyword,
+                "model": m,
+                "prompt_version": SERP_AUDIT_PROMPT_VERSION,
+                "serp_md5": serp_md5,
+            }
+        )
+        if isinstance(cached, dict):
+            raw_audit = SerpAuditResult.model_validate(cached)
+            return raw_audit, apply_audit_guardrails(raw_audit, keyword), True, client
+
+    cache_key = {
+        "keyword": keyword,
+        "model": model_name,
+        "prompt_version": SERP_AUDIT_PROMPT_VERSION,
+        "serp_md5": serp_md5,
+    }
+    prompt = build_serp_audit_prompt(keyword, serp_summary)
+    api_key = gemini_api_key if gemini_api_key is not None else config.get_gemini_api_key()
+    raw_audit, active_client = generate_structured_json(
+        prompt=prompt,
+        schema=SerpAuditResult,
+        model_name=model_name,
+        temperature=0.1,
+        api_key=api_key,
+        client=client,
+        client_factory=client_factory,
+        fallback_models=fallbacks,
+        exhausted_models=exhausted_models,
+    )
+
+    cache.set(
+        cache_key,
+        raw_audit.model_dump(),
+        metadata={"model": model_name, "prompt_version": SERP_AUDIT_PROMPT_VERSION},
+    )
+    guarded = apply_audit_guardrails(raw_audit, keyword)
+    return raw_audit, guarded, False, active_client
 
 
 def audit_serp_with_gemini(
@@ -183,52 +365,19 @@ def audit_serp_with_gemini(
     fallback_models: list[str] | None = None,
     exhausted_models: set[str] | None = None,
 ) -> tuple[SerpAuditResult, bool, Any | None]:
-    """Audit extracted SERP data via Gemini structured output, using separate MD5 cache."""
-    serp_md5 = compute_md5(serp_summary)
-    fallbacks = list(fallback_models if fallback_models is not None else config.GEMINI_FALLBACK_MODELS)
-    for m in dict.fromkeys([model_name, *fallbacks]):
-        cached = cache.get(
-            {
-                "keyword": keyword,
-                "model": m,
-                "prompt_version": SERP_AUDIT_PROMPT_VERSION,
-                "serp_md5": serp_md5,
-            }
-        )
-        if isinstance(cached, dict):
-            return SerpAuditResult.model_validate(cached), True, client
-
-    cache_key = {
-        "keyword": keyword,
-        "model": model_name,
-        "prompt_version": SERP_AUDIT_PROMPT_VERSION,
-        "serp_md5": serp_md5,
-    }
-    prompt = build_serp_audit_prompt(keyword, serp_summary)
-    api_key = gemini_api_key if gemini_api_key is not None else config.get_gemini_api_key()
-    audit, active_client = generate_structured_json(
-        prompt=prompt,
-        schema=SerpAuditResult,
-        model_name=model_name,
-        temperature=0.1,
-        api_key=api_key,
+    """Audit extracted SERP data via Gemini v4 structured output with MD5 caching."""
+    _, guarded, from_cache, active_client = _audit_serp_with_gemini_raw(
+        keyword=keyword,
+        serp_summary=serp_summary,
+        cache=cache,
+        gemini_api_key=gemini_api_key,
         client=client,
         client_factory=client_factory,
-        fallback_models=fallbacks,
+        model_name=model_name,
+        fallback_models=fallback_models,
         exhausted_models=exhausted_models,
     )
-
-    updates: dict[str, Any] = {"keyword": keyword}
-    if not audit.has_clear_tool_intent or audit.google_widget_blocks_clicks:
-        updates["verdict"] = "SKIP"
-    audit = audit.model_copy(update=updates)
-
-    cache.set(
-        cache_key,
-        audit.model_dump(),
-        metadata={"model": model_name, "prompt_version": SERP_AUDIT_PROMPT_VERSION},
-    )
-    return audit, False, active_client
+    return guarded, from_cache, active_client
 
 
 def select_candidates_per_industry(
@@ -238,11 +387,12 @@ def select_candidates_per_industry(
     max_per_industry: int = config.MAX_SERP_CANDIDATES_PER_INDUSTRY,
     max_candidates: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Select surviving candidates fairly up to `max_per_industry` per industry."""
+    """Select surviving non-stale candidates up to `max_per_industry` per industry."""
     filtered = [
         item
         for item in candidates
-        if industry == "all" or str(item.get("industry") or "general") == industry
+        if (industry == "all" or str(item.get("industry") or "general") == industry)
+        and not has_stale_year(str(item.get("keyword") or ""))
     ]
     if max_candidates is not None:
         return filtered[:max_candidates] if max_candidates > 0 else filtered
@@ -284,7 +434,7 @@ def collect_wave2_related_keywords(
     *,
     already_seen_keywords: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract blocklist-filtered `relatedSearches` from `BUILD` verdicts for Wave 2."""
+    """Extract blocklist- and stale-year-filtered `relatedSearches` from `BUILD` verdicts."""
     seen: set[str] = {kw.strip().lower() for kw in (already_seen_keywords or set())}
     for opp in opportunities:
         if opp.get("keyword"):
@@ -298,7 +448,7 @@ def collect_wave2_related_keywords(
         parent_kw = str(opp.get("keyword") or "")
         for rel_kw in opp.get("related_searches", []):
             clean = str(rel_kw).strip().lower()
-            if not clean or clean in seen or matches_blocklist(clean):
+            if not clean or clean in seen or matches_blocklist(clean) or has_stale_year(clean):
                 continue
             seen.add(clean)
             wave2.append(
@@ -310,6 +460,56 @@ def collect_wave2_related_keywords(
                 }
             )
     return wave2
+
+
+def _flush_stage3_progress(
+    *,
+    out_file: Path,
+    wave2_file: Path,
+    new_opportunities: list[dict[str, Any]],
+    industry: str,
+    max_per_industry: int,
+    serper_cache_hits: int,
+    serper_calls: int,
+    gemini_cache_hits: int,
+    gemini_calls: int,
+) -> dict[str, Any]:
+    """Upsert completed audits + wave 2 keywords without deleting unreached or wave 2 rows."""
+    merged_opportunities = upsert_records(
+        out_file,
+        list_key="opportunities",
+        new_records=new_opportunities,
+    )
+    new_wave2 = collect_wave2_related_keywords(new_opportunities)
+    merged_wave2 = upsert_records(
+        wave2_file,
+        list_key="keywords",
+        new_records=new_wave2,
+    )
+    wave2_payload = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "industry_filter": industry,
+        "total_keywords": len(merged_wave2),
+        "keywords": merged_wave2,
+    }
+    atomic_write_json(wave2_file, wave2_payload)
+
+    payload: dict[str, Any] = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "industry_filter": industry,
+        "max_per_industry_cap": max_per_industry,
+        "audited_count": len(merged_opportunities),
+        "build_count": sum(1 for item in merged_opportunities if item.get("audit", {}).get("verdict") == "BUILD"),
+        "serper_cache_hits": serper_cache_hits,
+        "serper_calls": serper_calls,
+        "gemini_cache_hits": gemini_cache_hits,
+        "gemini_calls": gemini_calls,
+        "wave2_related_count": len(merged_wave2),
+        "wave2_related_path": str(wave2_file),
+        "opportunities": merged_opportunities,
+    }
+    atomic_write_json(out_file, payload)
+    return payload
 
 
 def run_serp_audit(
@@ -326,7 +526,11 @@ def run_serp_audit(
     genai_client_factory: Callable[[str], Any] = default_genai_client_factory,
     gemini_delay_sec: float = config.GEMINI_DELAY_SEC,
 ) -> dict[str, Any]:
-    """Run Stage 3 Serper fetch, relatedSearches extraction, and Gemini SERP audit."""
+    """Run Stage 3 Serper fetch, relatedSearches extraction, and Gemini v4 audit.
+
+    Upserts into `3_audited_opportunities.json` so full runs, `--industry` runs,
+    wave 2 rows, and interrupted partial runs never lose existing rows.
+    """
     in_file = Path(input_path or config.TREND_FILTERED_PATH)
     out_file = Path(output_path or config.AUDITED_OPPORTUNITIES_PATH)
     wave2_file = Path(wave2_output_path or config.WAVE2_RELATED_KEYWORDS_PATH)
@@ -348,86 +552,101 @@ def run_serp_audit(
     gemini_cache_hits = 0
     gemini_calls = 0
     exhausted_models: set[str] = set()
-    opportunities: list[dict[str, Any]] = []
+    new_opportunities: list[dict[str, Any]] = []
 
-    for idx, candidate in enumerate(candidates, start=1):
-        keyword = candidate["keyword"]
-        raw_serp, serper_cached = fetch_serper_serp(
-            keyword=keyword,
-            cache=serper_cache,
-            serper_api_key=serper_api_key,
-            session=http,
-        )
-        if serper_cached:
-            serper_cache_hits += 1
-        else:
-            serper_calls += 1
+    try:
+        for idx, candidate in enumerate(candidates, start=1):
+            keyword = candidate["keyword"]
+            raw_serp, serper_cached = fetch_serper_serp(
+                keyword=keyword,
+                cache=serper_cache,
+                serper_api_key=serper_api_key,
+                session=http,
+            )
+            if serper_cached:
+                serper_cache_hits += 1
+            else:
+                serper_calls += 1
 
-        serp_summary = extract_serp_summary(raw_serp)
-        serp_extras = extract_serp_extras(raw_serp)
-        audit, gemini_cached, gemini_client = audit_serp_with_gemini(
-            keyword=keyword,
-            serp_summary=serp_summary,
-            cache=gemini_cache,
-            gemini_api_key=gemini_api_key,
-            client=gemini_client,
-            client_factory=genai_client_factory,
-            exhausted_models=exhausted_models,
-        )
-        if gemini_cached:
-            gemini_cache_hits += 1
-        else:
-            gemini_calls += 1
+            serp_summary = extract_serp_summary(raw_serp)
+            serp_extras = extract_serp_extras(raw_serp)
+            raw_audit, audit, gemini_cached, gemini_client = _audit_serp_with_gemini_raw(
+                keyword=keyword,
+                serp_summary=serp_summary,
+                cache=gemini_cache,
+                gemini_api_key=gemini_api_key,
+                client=gemini_client,
+                client_factory=genai_client_factory,
+                exhausted_models=exhausted_models,
+            )
+            if gemini_cached:
+                gemini_cache_hits += 1
+            else:
+                gemini_calls += 1
+                if gemini_delay_sec > 0:
+                    time.sleep(gemini_delay_sec)
+
+            comp_score = compute_competition_score(audit.result_classifications)
+            audit_dict = audit.model_dump()
+            audit_dict["competition_score"] = comp_score
+            audit_dict["weak_serp_score"] = comp_score
+            audit_dict["raw_is_navigational"] = raw_audit.is_navigational
+            audit_dict["raw_verdict"] = raw_audit.verdict
+
+            new_opportunities.append(
+                {
+                    **candidate,
+                    "industry": str(candidate.get("industry") or "general"),
+                    "has_answer_box": serp_summary["has_answer_box"],
+                    "has_knowledge_graph": serp_summary["has_knowledge_graph"],
+                    "top_domains": [r["domain"] for r in serp_summary["organic_results"] if r.get("domain")],
+                    "organic_results": serp_summary["organic_results"],
+                    "related_searches": serp_extras["related_searches"],
+                    "people_also_ask": serp_extras["people_also_ask"],
+                    "audit": audit_dict,
+                }
+            )
+
             if idx % 10 == 0 or idx == len(candidates):
                 print(
                     f"  [Step 3 progress] {idx}/{len(candidates)} audited "
                     f"(serper_calls={serper_calls}, gemini_calls={gemini_calls})",
                     flush=True,
                 )
-            if gemini_delay_sec > 0:
-                time.sleep(gemini_delay_sec)
+                _flush_stage3_progress(
+                    out_file=out_file,
+                    wave2_file=wave2_file,
+                    new_opportunities=new_opportunities,
+                    industry=industry,
+                    max_per_industry=max_per_industry,
+                    serper_cache_hits=serper_cache_hits,
+                    serper_calls=serper_calls,
+                    gemini_cache_hits=gemini_cache_hits,
+                    gemini_calls=gemini_calls,
+                )
+    except BaseException:
+        if new_opportunities:
+            _flush_stage3_progress(
+                out_file=out_file,
+                wave2_file=wave2_file,
+                new_opportunities=new_opportunities,
+                industry=industry,
+                max_per_industry=max_per_industry,
+                serper_cache_hits=serper_cache_hits,
+                serper_calls=serper_calls,
+                gemini_cache_hits=gemini_cache_hits,
+                gemini_calls=gemini_calls,
+            )
+        raise
 
-        opportunities.append(
-            {
-                **candidate,
-                "industry": str(candidate.get("industry") or "general"),
-                "has_answer_box": serp_summary["has_answer_box"],
-                "has_knowledge_graph": serp_summary["has_knowledge_graph"],
-                "top_domains": [r["domain"] for r in serp_summary["organic_results"] if r.get("domain")],
-                "organic_results": serp_summary["organic_results"],
-                "related_searches": serp_extras["related_searches"],
-                "people_also_ask": serp_extras["people_also_ask"],
-                "audit": audit.model_dump(),
-            }
-        )
-
-    wave2_keywords = collect_wave2_related_keywords(opportunities)
-    wave2_payload = {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "industry_filter": industry,
-        "total_keywords": len(wave2_keywords),
-        "keywords": wave2_keywords,
-    }
-    wave2_file.parent.mkdir(parents=True, exist_ok=True)
-    wave2_file.write_text(
-        json.dumps(wave2_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    return _flush_stage3_progress(
+        out_file=out_file,
+        wave2_file=wave2_file,
+        new_opportunities=new_opportunities,
+        industry=industry,
+        max_per_industry=max_per_industry,
+        serper_cache_hits=serper_cache_hits,
+        serper_calls=serper_calls,
+        gemini_cache_hits=gemini_cache_hits,
+        gemini_calls=gemini_calls,
     )
-
-    payload: dict[str, Any] = {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "industry_filter": industry,
-        "max_per_industry_cap": max_per_industry,
-        "audited_count": len(opportunities),
-        "build_count": sum(1 for item in opportunities if item["audit"]["verdict"] == "BUILD"),
-        "serper_cache_hits": serper_cache_hits,
-        "serper_calls": serper_calls,
-        "gemini_cache_hits": gemini_cache_hits,
-        "gemini_calls": gemini_calls,
-        "wave2_related_count": len(wave2_keywords),
-        "wave2_related_path": str(wave2_file),
-        "opportunities": opportunities,
-    }
-
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    return payload
