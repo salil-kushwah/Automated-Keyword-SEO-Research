@@ -922,17 +922,22 @@ def generate_site_blueprint(
             return blueprint, True
 
     prompt = build_blueprint_prompt(top_tools)
-    api_key = gemini_api_key if gemini_api_key is not None else config.get_gemini_api_key()
+    gemini_keys = [gemini_api_key] if gemini_api_key is not None else config.get_gemini_api_keys()
+    exhausted_per_key: dict[int, set[str]] = {}
+    key_state: dict[str, int] = {"index": 0}
     used_models: list[str] = []
     blueprint, active_client = generate_structured_json(
         prompt=prompt,
         schema=SiteBlueprint,
         model_name=model_name,
         temperature=0.2,
-        api_key=api_key,
+        api_key=gemini_api_key,
+        api_keys=gemini_keys,
         client=client,
         client_factory=client_factory,
         fallback_models=config.GEMINI_FALLBACK_MODELS,
+        exhausted_per_key=exhausted_per_key,
+        key_state=key_state,
         used_model_out=used_models,
     )
 
@@ -950,10 +955,13 @@ def generate_site_blueprint(
             schema=SiteBlueprint,
             model_name=model_name,
             temperature=0.1,
-            api_key=api_key,
+            api_key=gemini_api_key,
+            api_keys=gemini_keys,
             client=active_client,
             client_factory=client_factory,
             fallback_models=config.GEMINI_FALLBACK_MODELS,
+            exhausted_per_key=exhausted_per_key,
+            key_state=key_state,
             used_model_out=used_models,
         )
         validate_blueprint_tools(blueprint, top_tools)

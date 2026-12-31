@@ -76,6 +76,7 @@ def _isolate_runtime_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(config, "GKP_IMPORTED_PATH", data_dir / "gkp_keywords.json")
     monkeypatch.setattr(config, "WINNING_TOOLS_CSV_PATH", out_dir / "winning_tools.csv")
     monkeypatch.setattr(config, "SITE_BLUEPRINT_MD_PATH", out_dir / "site_blueprint.md")
+    monkeypatch.setattr(config, "API_KEYS_PATH", tmp_path / "api keys.txt")
 
 
 # ---------------------------------------------------------------------------
@@ -4069,6 +4070,81 @@ def test_output_csv_breakdown_sources_confidence_reason_and_done_when(tmp_path: 
     assert by_kw["cargo planner"]["needs_review"] == "True"
     assert by_kw["wise price calculator"]["verdict"] == "SKIP"
     assert by_kw["rent vs buy calculator nyt"]["verdict"] == "SKIP"
+
+
+def test_gemini_multi_key_failover_from_api_keys_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exhausting models on primary Gemini key automatically fails over to backup project key without printing secrets."""
+    from pipeline.step3_serp_audit import SerpAIClassification
+
+    keys_file = tmp_path / "api keys.txt"
+    keys_file.write_text(
+        "api keys\nserper = test-serper-secret\ngemini = primary-secret-key, backup-secret-key\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "API_KEYS_PATH", keys_file)
+    monkeypatch.setenv("GEMINI_API_KEY", "primary-secret-key")
+
+    loaded_keys = config.get_gemini_api_keys()
+    assert loaded_keys == ["primary-secret-key", "backup-secret-key"]
+
+    rpd_err = RuntimeError("429 GenerateRequestsPerDayPerProjectPerModel exceeded")
+    expected_ai = SerpAIClassification(
+        keyword="json formatter",
+        has_clear_tool_intent=True,
+        is_navigational=False,
+        google_widget_blocks_clicks=False,
+        answered_by_one_line_fact=False,
+        execution_type="Client-Side",
+        result_classifications=[],
+        weakness_reasons=["Forums ranking in top 5"],
+    )
+
+    clients_by_key: dict[str, MagicMock] = {}
+
+    def fake_factory(api_key: str) -> MagicMock:
+        client = MagicMock()
+        if api_key == "primary-secret-key":
+            # Both primary and fallback models on key #1 hit daily quota
+            client.models.generate_content.side_effect = [rpd_err, rpd_err]
+        else:
+            client.models.generate_content.return_value = SimpleNamespace(
+                parsed=expected_ai, text=expected_ai.model_dump_json()
+            )
+        clients_by_key[api_key] = client
+        return client
+
+    used_models: list[str] = []
+    exhausted_per_key: dict[int, set[str]] = {}
+    key_state: dict[str, int] = {"index": 0}
+    res, active_client = generate_structured_json(
+        prompt="audit",
+        schema=SerpAIClassification,
+        model_name="gemini-3.5-flash-lite",
+        fallback_models=["gemini-3.1-flash-lite"],
+        temperature=0.1,
+        api_keys=loaded_keys,
+        client_factory=fake_factory,
+        exhausted_per_key=exhausted_per_key,
+        key_state=key_state,
+        used_model_out=used_models,
+    )
+
+    assert res.keyword == "json formatter"
+    assert key_state["index"] == 1
+    assert active_client is clients_by_key["backup-secret-key"]
+    assert used_models == ["gemini-3.5-flash-lite"]
+    assert clients_by_key["backup-secret-key"].models.generate_content.call_args.kwargs["model"] == "gemini-3.5-flash-lite"
+
+    # Never log API secrets during failover
+    captured = capsys.readouterr()
+    assert "primary-secret-key" not in captured.out
+    assert "backup-secret-key" not in captured.out
+    assert "Switching to backup API key #2" in captured.out
+
 
 
 
