@@ -318,12 +318,13 @@ def _audit_serp_with_gemini_raw(
     model_name: str = config.GEMINI_MODEL,
     fallback_models: list[str] | None = None,
     exhausted_models: set[str] | None = None,
+    model_used_out: list[str] | None = None,
 ) -> tuple[SerpAuditResult, SerpAuditResult, bool, Any | None]:
     """Audit extracted SERP data via Gemini v4 and return `(raw_audit, guarded_audit, cached, client)`."""
     serp_md5 = compute_md5(serp_summary)
     fallbacks = list(fallback_models if fallback_models is not None else config.GEMINI_FALLBACK_MODELS)
     for m in dict.fromkeys([model_name, *fallbacks]):
-        cached = cache.get(
+        envelope = cache.get_envelope(
             {
                 "keyword": keyword,
                 "model": m,
@@ -331,8 +332,10 @@ def _audit_serp_with_gemini_raw(
                 "serp_md5": serp_md5,
             }
         )
-        if isinstance(cached, dict):
-            raw_audit = SerpAuditResult.model_validate(cached)
+        if isinstance(envelope, dict) and isinstance(envelope.get("response"), dict):
+            raw_audit = SerpAuditResult.model_validate(envelope["response"])
+            if model_used_out is not None:
+                model_used_out.append(str((envelope.get("metadata") or {}).get("model") or m))
             return raw_audit, apply_audit_guardrails(raw_audit, keyword), True, client
 
     prompt = build_serp_audit_prompt(keyword, serp_summary)
@@ -351,6 +354,8 @@ def _audit_serp_with_gemini_raw(
         used_model_out=used_models,
     )
     actual_model = used_models[0] if used_models else model_name
+    if model_used_out is not None:
+        model_used_out.append(actual_model)
     actual_cache_key = {
         "keyword": keyword,
         "model": actual_model,
@@ -587,6 +592,7 @@ def run_serp_audit(
 
             serp_summary = extract_serp_summary(raw_serp)
             serp_extras = extract_serp_extras(raw_serp)
+            audit_models_used: list[str] = []
             raw_audit, audit, gemini_cached, gemini_client = _audit_serp_with_gemini_raw(
                 keyword=keyword,
                 serp_summary=serp_summary,
@@ -595,6 +601,7 @@ def run_serp_audit(
                 client=gemini_client,
                 client_factory=genai_client_factory,
                 exhausted_models=exhausted_models,
+                model_used_out=audit_models_used,
             )
             if gemini_cached:
                 gemini_cache_hits += 1
@@ -609,6 +616,7 @@ def run_serp_audit(
             audit_dict["weak_serp_score"] = comp_score
             audit_dict["raw_is_navigational"] = raw_audit.is_navigational
             audit_dict["raw_verdict"] = raw_audit.verdict
+            audit_dict["model_used"] = audit_models_used[0] if audit_models_used else config.GEMINI_MODEL
 
             new_opportunities.append(
                 {

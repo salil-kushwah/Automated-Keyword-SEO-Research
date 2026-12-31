@@ -2900,6 +2900,143 @@ def test_schema_version_excludes_outdated_rows_from_storage_and_ranking(tmp_path
     assert {r["keyword"] for r in merged} == {"current v2 dev tool", "new v2 infra"}
 
 
+def test_fallback_model_name_saved_in_audit_record_and_blueprint(tmp_path: Path) -> None:
+    """Item 6: Fallback model that answered is recorded in Step 3 audit rows, Step 4 blueprint, and cache."""
+    trend_path = tmp_path / "2_trends.json"
+    audited_path = tmp_path / "3_audited.json"
+    wave2_path = tmp_path / "3b_wave2.json"
+    csv_path = tmp_path / "winning_tools.csv"
+    md_path = tmp_path / "site_blueprint.md"
+    cache_dir = tmp_path / "cache"
+
+    trend_path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
+                        "keyword": "jwt token tester",
+                        "industry": "dev_ai",
+                        "normalized_interest": 40.0,
+                        "cross_industry_interest": 40.0,
+                        "avg_interest": 40.0,
+                        "trend_slope": "stable",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    mock_session = MagicMock()
+    mock_session.post.return_value = MagicMock(
+        json=lambda: {
+            "organic": [
+                {"position": 1, "title": "Forum", "link": "https://forum.example/jwt", "snippet": "Help"}
+            ]
+        }
+    )
+
+    rpd_err = RuntimeError("429 GenerateRequestsPerDayPerProjectPerModel exceeded")
+    fallback_audit = _make_v3_audit("jwt token tester", verdict="BUILD")
+    step3_client = MagicMock()
+    step3_client.models.generate_content.side_effect = [
+        rpd_err,
+        SimpleNamespace(parsed=fallback_audit, text=fallback_audit.model_dump_json()),
+    ]
+
+    with patch("utils.llm.time.sleep"):
+        res3 = run_serp_audit(
+            input_path=trend_path,
+            output_path=audited_path,
+            wave2_output_path=wave2_path,
+            cache_dir=cache_dir,
+            serper_api_key="test-serper",
+            gemini_api_key="test-gemini",
+            session=mock_session,
+            genai_client_factory=lambda _k: step3_client,
+            gemini_delay_sec=0.0,
+        )
+
+    assert res3["opportunities"][0]["audit"]["model_used"] == config.GEMINI_FALLBACK_MODELS[0]
+    assert len(list((cache_dir / "gemini").glob("*.json"))) == 1
+    gem_cache_payload = json.loads(next((cache_dir / "gemini").glob("*.json")).read_text(encoding="utf-8"))
+    assert gem_cache_payload["metadata"]["model"] == config.GEMINI_FALLBACK_MODELS[0]
+
+    # Cached re-run of Step 3 must STILL report the fallback model, not main model.
+    step3_client.models.generate_content.reset_mock()
+    res3_cached = run_serp_audit(
+        input_path=trend_path,
+        output_path=audited_path,
+        wave2_output_path=wave2_path,
+        cache_dir=cache_dir,
+        serper_api_key="test-serper",
+        gemini_api_key="test-gemini",
+        session=mock_session,
+        genai_client_factory=lambda _k: step3_client,
+        gemini_delay_sec=0.0,
+    )
+    assert res3_cached["gemini_cache_hits"] == 1
+    assert res3_cached["opportunities"][0]["audit"]["model_used"] == config.GEMINI_FALLBACK_MODELS[0]
+
+    # Step 4 blueprint fallback model is recorded both live and on cache hit.
+    bp = SiteBlueprint(
+        executive_summary="Dev hub.",
+        top_recommended_hub="Dev Hub",
+        clusters=[
+            NicheCluster(
+                niche_name="Dev Hub",
+                site_concept="Static dev utilities",
+                target_audience="Devs",
+                primary_rpm_tier="High",
+                monetization_strategy="Ads",
+                shared_architecture="Static HTML",
+                internal_linking_strategy="Cross links",
+                tools=[
+                    BlueprintToolPlan(
+                        keyword="jwt token tester",
+                        tool_name="JWT Token Tester",
+                        url_slug="/jwt-token-tester",
+                        page_title="JWT Token Tester",
+                        execution_type="Client-Side",
+                        mvp_scope="Decode JWT",
+                        differentiator="Forum #1",
+                    )
+                ],
+            )
+        ],
+        recommended_build_order=["jwt token tester"],
+    )
+    step4_client = MagicMock()
+    step4_client.models.generate_content.side_effect = [
+        rpd_err,
+        SimpleNamespace(parsed=bp, text=bp.model_dump_json()),
+    ]
+    with patch("utils.llm.time.sleep"):
+        res4 = run_cluster_and_export(
+            input_path=audited_path,
+            csv_output_path=csv_path,
+            blueprint_output_path=md_path,
+            cache_dir=cache_dir,
+            gemini_api_key="test-gemini",
+            genai_client_factory=lambda _k: step4_client,
+        )
+    assert res4["blueprint_model"] == config.GEMINI_FALLBACK_MODELS[0]
+    bp_cache_payload = json.loads(next((cache_dir / "blueprint").glob("*.json")).read_text(encoding="utf-8"))
+    assert bp_cache_payload["metadata"]["model"] == config.GEMINI_FALLBACK_MODELS[0]
+
+    res4_cached = run_cluster_and_export(
+        input_path=audited_path,
+        csv_output_path=csv_path,
+        blueprint_output_path=md_path,
+        cache_dir=cache_dir,
+        gemini_api_key="test-gemini",
+        genai_client_factory=lambda _k: step4_client,
+    )
+    assert res4_cached["blueprint_cache_hit"] is True
+    assert res4_cached["blueprint_model"] == config.GEMINI_FALLBACK_MODELS[0]
+
+
+
 
 
 

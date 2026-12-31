@@ -499,9 +499,12 @@ def generate_site_blueprint(
     client: Any | None = None,
     client_factory: Callable[[str], Any] = default_genai_client_factory,
     model_name: str = config.GEMINI_MODEL,
+    model_used_out: list[str] | None = None,
 ) -> tuple[SiteBlueprint, bool]:
     """Cluster top BUILD tools into cohesive ad-supported hubs and validate 1-to-1 coverage."""
     if not top_tools:
+        if model_used_out is not None:
+            model_used_out.append("none")
         return (
             SiteBlueprint(
                 executive_summary="No audited BUILD tools met the demand threshold to build a site blueprint.",
@@ -514,16 +517,18 @@ def generate_site_blueprint(
 
     payload_md5 = compute_md5(top_tools)
     for m in dict.fromkeys([model_name, *config.GEMINI_FALLBACK_MODELS]):
-        cached = cache.get(
+        envelope = cache.get_envelope(
             {
                 "model": m,
                 "prompt_version": BLUEPRINT_PROMPT_VERSION,
                 "tools_md5": payload_md5,
             }
         )
-        if isinstance(cached, dict):
-            blueprint = SiteBlueprint.model_validate(cached)
+        if isinstance(envelope, dict) and isinstance(envelope.get("response"), dict):
+            blueprint = SiteBlueprint.model_validate(envelope["response"])
             validate_blueprint_tools(blueprint, top_tools)
+            if model_used_out is not None:
+                model_used_out.append(str((envelope.get("metadata") or {}).get("model") or m))
             return blueprint, True
 
     prompt = build_blueprint_prompt(top_tools)
@@ -564,6 +569,8 @@ def generate_site_blueprint(
         validate_blueprint_tools(blueprint, top_tools)
 
     actual_model = used_models[-1] if used_models else model_name
+    if model_used_out is not None:
+        model_used_out.append(actual_model)
     cache.set(
         {
             "model": actual_model,
@@ -713,8 +720,14 @@ def run_cluster_and_export(
     compatible_opps, excluded_outdated_count = filter_compatible_records(
         all_opportunities, expected_schema_version=config.DATA_SCHEMA_VERSION
     )
+    if excluded_outdated_count > 0:
+        print(
+            f"[Step 4] Excluded {excluded_outdated_count} outdated opportunity row(s) "
+            f"(expected schema_version={config.DATA_SCHEMA_VERSION}).",
+            flush=True,
+        )
     ranked_df = rank_opportunities_dataframe(
-        all_opportunities, expected_schema_version=config.DATA_SCHEMA_VERSION
+        compatible_opps, expected_schema_version=config.DATA_SCHEMA_VERSION
     )
 
     csv_file.parent.mkdir(parents=True, exist_ok=True)
@@ -728,11 +741,13 @@ def run_cluster_and_export(
     build_df = scoped_df[scoped_df["verdict"] == "BUILD"]
     top_df = build_df.head(top_n).copy()
     top_tools_payload = top_df.to_dict(orient="records")
+    bp_models_used: list[str] = []
     blueprint, blueprint_cached = generate_site_blueprint(
         top_tools=top_tools_payload,
         cache=blueprint_cache,
         gemini_api_key=gemini_api_key,
         client_factory=genai_client_factory,
+        model_used_out=bp_models_used,
     )
 
     markdown = render_blueprint_markdown(
@@ -753,6 +768,7 @@ def run_cluster_and_export(
         "top_blueprint_count": len(top_df),
         "cluster_count": len(blueprint.clusters),
         "top_recommended_hub": blueprint.top_recommended_hub,
+        "blueprint_model": bp_models_used[0] if bp_models_used else config.GEMINI_MODEL,
         "blueprint_cache_hit": blueprint_cached,
         "csv_path": str(csv_file),
         "blueprint_path": str(md_file),
