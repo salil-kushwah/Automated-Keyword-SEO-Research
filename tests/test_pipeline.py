@@ -483,7 +483,8 @@ def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> No
     assert res1["audited_count"] == 2
     assert res1["serper_calls"] == 2
     assert res1["gemini_calls"] == 2
-    assert res1["build_count"] == 2
+    assert res1["candidate_count"] == 2
+    assert res1["build_count"] == 0
     assert mock_sleep.call_count == 2
     mock_sleep.assert_called_with(config.GEMINI_DELAY_SEC)
 
@@ -532,10 +533,12 @@ def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> No
 
 
 def test_step3_prompt_v4_and_tool_intent_guardrail(tmp_path: Path) -> None:
-    from pipeline.step3_serp_audit import build_serp_audit_prompt
+    from pipeline.step3_serp_audit import SerpAIClassification, build_serp_audit_prompt
 
-    assert SERP_AUDIT_PROMPT_VERSION == "v4"
+    assert SERP_AUDIT_PROMPT_VERSION == "v5"
+    assert "verdict" not in SerpAIClassification.model_fields
     prompt = build_serp_audit_prompt("ssl tax rate", {"organic_results": []})
+    assert "Do NOT decide BUILD/SKIP" in prompt
     assert "has_clear_tool_intent=false" in prompt
     assert "is_navigational=true" in prompt
     assert "answered_by_one_line_fact=true" in prompt
@@ -543,7 +546,7 @@ def test_step3_prompt_v4_and_tool_intent_guardrail(tmp_path: Path) -> None:
     assert "small_site_tool" in prompt
     assert "stripe fee calculator" in prompt
 
-    # Even if a mocked LLM returns verdict="BUILD" with has_clear_tool_intent=False, guardrail forces SKIP.
+    # Even if a mocked LLM returns verdict="BUILD" with has_clear_tool_intent=False, Python computes SKIP.
     inconsistent_audit = _make_v3_audit(
         "ssl tax rate", verdict="BUILD", has_clear_tool_intent=False
     )
@@ -1102,7 +1105,8 @@ def test_step3_per_industry_cap_and_related_searches_extraction(tmp_path: Path) 
     )
 
     assert res["audited_count"] == 2
-    assert res["build_count"] == 1
+    assert res["candidate_count"] == 1
+    assert res["build_count"] == 0
     assert res["wave2_related_count"] == 1
     wave2_data = json.loads(wave2_path.read_text(encoding="utf-8"))
     # Only BUILD opportunity's non-blocked relatedSearch survives ('stripe payout calculator' belongs to SKIP).
@@ -2190,7 +2194,7 @@ def test_step3_full_and_interrupted_runs_preserve_existing_rows(tmp_path: Path) 
     assert kws_after_interrupt == {"wave2 hidden tool", "unreached infra row", "new dev tool"}
     new_row = next(o for o in after_interrupt if o["keyword"] == "new dev tool")
     assert "raw_is_navigational" in new_row["audit"]
-    assert "raw_verdict" in new_row["audit"]
+    assert new_row["audit"]["verdict"] == "CANDIDATE"
 
     # Now finish full industry="all" run cleanly — must STILL preserve wave 2 & unreached rows.
     mock_client2 = MagicMock()
@@ -3201,6 +3205,66 @@ def test_cpc_value_scoring_and_assumed_zero_points() -> None:
     assert by_kw["no cpc fintech tool"]["composite_score"] == by_kw["no cpc audio tool"]["composite_score"]
     # Real $5 CPC adds exactly 5.0 points over assumed (0 points) for identical competition/demand/trend.
     assert by_kw["high cpc fintech tool"]["composite_score"] - by_kw["no cpc fintech tool"]["composite_score"] == pytest.approx(5.0)
+
+
+def test_verdict_calculated_strictly_in_python() -> None:
+    """Item 9: AI only classifies signals; Python ignores any stale/injected AI verdict."""
+    from pipeline.step3_serp_audit import SerpAIClassification, apply_audit_guardrails
+
+    assert "verdict" not in SerpAIClassification.model_fields
+
+    # Even if a legacy/mocked audit says verdict="SKIP" while signals are clean, Python awards CANDIDATE / BUILD.
+    clean_signals_wrong_ai_verdict = {
+        "keyword": "cron expression tester",
+        "has_clear_tool_intent": True,
+        "is_navigational": False,
+        "google_widget_blocks_clicks": False,
+        "answered_by_one_line_fact": False,
+        "result_classifications": [{"position": 1, "domain": "forum.example", "category": "forum"}],
+        "weakness_reasons": ["Forum ranks #1"],
+        "execution_type": "Client-Side",
+        "verdict": "SKIP",
+    }
+    df = rank_opportunities_dataframe(
+        [
+            {
+                "schema_version": config.DATA_SCHEMA_VERSION,
+                "keyword": "cron expression tester",
+                "industry": "dev_ai",
+                "monthly_searches": 1200,
+                "normalized_interest": 30.0,
+                "cross_industry_interest": 30.0,
+                "trend_slope": "stable",
+                "audit": clean_signals_wrong_ai_verdict,
+            },
+            {
+                "schema_version": config.DATA_SCHEMA_VERSION,
+                "keyword": "cron expression builder",
+                "industry": "dev_ai",
+                "normalized_interest": 30.0,
+                "cross_industry_interest": 30.0,
+                "trend_slope": "stable",
+                "audit": {**clean_signals_wrong_ai_verdict, "keyword": "cron expression builder"},
+            },
+        ]
+    )
+    verdicts = dict(zip(df["keyword"], df["verdict"]))
+    assert verdicts["cron expression tester"] == "BUILD"
+    assert verdicts["cron expression builder"] == "CANDIDATE"
+
+    ai_obj = SerpAIClassification(
+        keyword="cron expression tester",
+        has_clear_tool_intent=True,
+        is_navigational=False,
+        google_widget_blocks_clicks=False,
+        answered_by_one_line_fact=False,
+        result_classifications=[SerpResultClassification(position=1, domain="forum.example", category="forum")],
+        weakness_reasons=["Forum #1"],
+        execution_type="Client-Side",
+    )
+    assert apply_audit_guardrails(ai_obj, "cron expression tester").verdict == "CANDIDATE"
+    assert apply_audit_guardrails(ai_obj, "cron expression tester", monthly_searches=500).verdict == "BUILD"
+
 
 
 

@@ -14,7 +14,7 @@ import pandas as pd
 from pydantic import BaseModel
 
 import config
-from pipeline.step3_serp_audit import compute_competition_score
+from pipeline.step3_serp_audit import compute_competition_score, compute_verdict_from_signals
 from utils.cache import DiskCache, compute_md5
 from utils.filters import canonicalize_for_dedup, has_stale_year
 from utils.keyword_planner import load_gkp_metrics
@@ -323,50 +323,30 @@ def _evaluate_verdict(
     competition_score: float | None = None,
     monthly_searches: int | None = None,
 ) -> tuple[str, bool, list[str]]:
-    """Apply SERP filters, GKP BUILD floor, CANDIDATE ceiling, UNKNOWN_DEMAND, and MIN_BUILD_INTEREST."""
+    """Compute final verdict deterministically in Python from classified signals and demand."""
     kw_lower = keyword.strip().lower()
     is_nav = bool(audit.get("is_navigational", False))
-    raw_verdict = str(audit.get("verdict", "SKIP"))
-    verdict = raw_verdict
     reasons = list(audit.get("weakness_reasons", []))
 
     if kw_lower in config.NAVIGATIONAL_FORCE_SKIP:
         is_nav = True
-        verdict = "SKIP"
 
-    too_strong = competition_score is not None and competition_score < config.MIN_BUILD_COMPETITION_SCORE
-    if (
-        has_stale_year(keyword)
-        or not bool(audit.get("has_clear_tool_intent", True))
-        or is_nav
-        or bool(audit.get("google_widget_blocks_clicks", False))
-        or bool(audit.get("answered_by_one_line_fact", False))
-        or (verdict in {"BUILD", "CANDIDATE"} and too_strong)
-    ):
-        verdict = "SKIP"
-        if has_stale_year(keyword) and "Stale year in keyword" not in reasons:
-            reasons.append("Stale year in keyword")
-        if too_strong and "Competition too strong (< MIN_BUILD_COMPETITION_SCORE)" not in reasons:
-            reasons.append("Competition too strong (< MIN_BUILD_COMPETITION_SCORE)")
-
-    if verdict in {"BUILD", "CANDIDATE"}:
-        if monthly_searches is not None:
-            if monthly_searches < config.MIN_BUILD_MONTHLY_SEARCHES:
-                verdict = "LOW_DEMAND"
-            else:
-                verdict = "BUILD"
-        elif (
-            demand_status == "unknown"
-            or normalized_interest is None
-            or cross_industry_interest is None
-        ):
-            verdict = "UNKNOWN_DEMAND"
-        elif cross_industry_interest < config.MIN_BUILD_INTEREST:
-            verdict = "LOW_DEMAND"
-        else:
-            # Never assign BUILD without measured monthly search volume from GKP.
-            verdict = "CANDIDATE"
-
+    has_classes = bool(audit.get("result_classifications")) or competition_score is not None
+    verdict = compute_verdict_from_signals(
+        keyword=keyword,
+        has_clear_tool_intent=bool(audit.get("has_clear_tool_intent", True)),
+        is_navigational=is_nav,
+        google_widget_blocks_clicks=bool(audit.get("google_widget_blocks_clicks", False)),
+        answered_by_one_line_fact=bool(audit.get("answered_by_one_line_fact", False)),
+        competition_score=competition_score,
+        has_classifications=has_classes,
+        monthly_searches=monthly_searches,
+        normalized_interest=normalized_interest,
+        cross_industry_interest=cross_industry_interest,
+        demand_status=demand_status,
+        evaluate_trends_demand=True,
+        reasons_out=reasons,
+    )
     return verdict, is_nav, reasons
 
 

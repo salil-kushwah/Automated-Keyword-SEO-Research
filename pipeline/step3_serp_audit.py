@@ -16,10 +16,11 @@ from pydantic import BaseModel, Field
 import config
 from utils.cache import DiskCache, compute_md5
 from utils.filters import has_stale_year, matches_blocklist
+from utils.keyword_planner import load_gkp_metrics
 from utils.llm import default_genai_client_factory, generate_structured_json
 from utils.storage import atomic_write_json, upsert_records
 
-SERP_AUDIT_PROMPT_VERSION = "v4"
+SERP_AUDIT_PROMPT_VERSION = "v5"
 
 ResultCategory = Literal[
     "big_site_tool",
@@ -40,8 +41,8 @@ class SerpResultClassification(BaseModel):
     category: ResultCategory
 
 
-class SerpAuditResult(BaseModel):
-    """Structured SERP classification output returned by Gemini v3 audit."""
+class SerpAIClassification(BaseModel):
+    """Structured SERP classification output returned by Gemini (verdict computed in Python)."""
 
     keyword: str
     has_clear_tool_intent: bool
@@ -51,7 +52,82 @@ class SerpAuditResult(BaseModel):
     result_classifications: list[SerpResultClassification]
     weakness_reasons: list[str]
     execution_type: Literal["Client-Side", "Oracle-Backend"]
-    verdict: Literal["BUILD", "SKIP"]
+
+
+class SerpAuditResult(SerpAIClassification):
+    """Full SERP audit result including the Python-computed verdict."""
+
+    verdict: Literal["BUILD", "CANDIDATE", "LOW_DEMAND", "SKIP"] = "SKIP"
+
+
+def compute_verdict_from_signals(
+    *,
+    keyword: str,
+    has_clear_tool_intent: bool,
+    is_navigational: bool,
+    google_widget_blocks_clicks: bool,
+    answered_by_one_line_fact: bool,
+    competition_score: float | None,
+    has_classifications: bool = True,
+    monthly_searches: int | None = None,
+    normalized_interest: float | None = None,
+    cross_industry_interest: float | None = None,
+    demand_status: str | None = None,
+    evaluate_trends_demand: bool = False,
+    reasons_out: list[str] | None = None,
+) -> str:
+    """Deterministically calculate keyword verdict in Python from classified signals and demand."""
+    reasons: list[str] = []
+    stale = has_stale_year(keyword)
+    too_strong = (
+        has_classifications
+        and competition_score is not None
+        and competition_score < config.MIN_BUILD_COMPETITION_SCORE
+    )
+    if stale:
+        reasons.append("Stale year in keyword")
+    if not has_clear_tool_intent:
+        reasons.append("No clear web-tool intent")
+    if is_navigational:
+        reasons.append("Navigational / brand-dominated query")
+    if google_widget_blocks_clicks:
+        reasons.append("Google widget satisfies query")
+    if answered_by_one_line_fact:
+        reasons.append("Answered by one-line fact")
+    if too_strong:
+        reasons.append("Competition too strong (< MIN_BUILD_COMPETITION_SCORE)")
+
+    if reasons_out is not None:
+        for r in reasons:
+            if r not in reasons_out:
+                reasons_out.append(r)
+
+    if (
+        stale
+        or not has_clear_tool_intent
+        or is_navigational
+        or google_widget_blocks_clicks
+        or answered_by_one_line_fact
+        or too_strong
+    ):
+        return "SKIP"
+
+    if monthly_searches is not None:
+        if monthly_searches < config.MIN_BUILD_MONTHLY_SEARCHES:
+            return "LOW_DEMAND"
+        return "BUILD"
+
+    if evaluate_trends_demand:
+        if (
+            demand_status == "unknown"
+            or normalized_interest is None
+            or cross_industry_interest is None
+        ):
+            return "UNKNOWN_DEMAND"
+        if cross_industry_interest < config.MIN_BUILD_INTEREST:
+            return "LOW_DEMAND"
+
+    return "CANDIDATE"
 
 
 def compute_competition_score(
@@ -231,12 +307,12 @@ def fetch_serper_serp(
 
 
 def build_serp_audit_prompt(keyword: str, serp_summary: dict[str, Any]) -> str:
-    """Build strict anti-hallucination SERP classification prompt for Gemini v4."""
+    """Build strict anti-hallucination SERP classification prompt for Gemini v5."""
     serp_json = json.dumps(serp_summary, indent=2, ensure_ascii=False)
     sample_big = ", ".join(sorted(config.BIG_TOOL_DOMAINS)[:15])
     return (
-        "You are an SEO micro-tool opportunity auditor.\n"
-        "Evaluate ONLY the real Google SERP JSON provided below.\n"
+        "You are an SEO micro-tool SERP classifier.\n"
+        "Classify ONLY the real Google SERP JSON provided below. Do NOT decide BUILD/SKIP; Python computes the verdict.\n"
         "STRICT RULES:\n"
         "1. Do NOT invent search volume, keyword difficulty, or numeric competition scores.\n"
         "2. Classify EVERY organic result in `result_classifications` using one exact category:\n"
@@ -247,35 +323,35 @@ def build_serp_audit_prompt(keyword: str, serp_summary: dict[str, Any]) -> str:
         "   - 'official_page': official brand/platform/government homepage, login, pricing, or product landing page\n"
         "   - 'app_store': Google Play, Apple App Store, Microsoft Store, Chrome Web Store\n"
         "   - 'other': directory, video, shopping listing, or unrelated page\n"
-        "3. Set has_clear_tool_intent=false and verdict='SKIP' if:\n"
+        "3. Set has_clear_tool_intent=false if:\n"
         "   a) The query is troubleshooting, error, review, or info-only ('not uploading', 'review', 'fix', 'examples').\n"
         "   b) The query is an unrelated homonym (e.g., 'ssl tax rate', 'binomial pdf').\n"
         "   c) The SERP is dominated by mobile/desktop app stores for a native app rather than a web tool.\n"
-        "4. Set is_navigational=true and verdict='SKIP' ONLY when users want ONE specific website, SaaS product, "
+        "4. Set is_navigational=true ONLY when users want ONE specific website, SaaS product, "
         "or publisher's branded tool (e.g., 'cargo planner', 'wise price calculator', 'rent vs buy calculator nyt').\n"
         "   Generic utility queries (e.g., 'freelance hourly rate') and third-party ecosystem/fee calculators "
         "(e.g., 'stripe fee calculator', 'paypal fee check', 'fiverr fees') are NOT navigational (set "
         "is_navigational=false), even if an official brand page or exact-match generic domain appears.\n"
-        "5. Set answered_by_one_line_fact=true and verdict='SKIP' if the query is answered by a simple one-line fact, "
+        "5. Set answered_by_one_line_fact=true if the query is answered by a simple one-line fact, "
         "definition, or single static number (e.g., 'how much is a board foot' definition).\n"
-        "6. Set google_widget_blocks_clicks=true and verdict='SKIP' if has_answer_box or has_knowledge_graph satisfies "
+        "6. Set google_widget_blocks_clicks=true if has_answer_box or has_knowledge_graph satisfies "
         "the query directly on Google.\n"
         "7. Classify execution_type as 'Client-Side' (pure browser JS/WASM) or 'Oracle-Backend' (DNS/SSL/API server needed).\n"
-        "8. Set verdict='BUILD' only if has_clear_tool_intent is true, is_navigational is false, answered_by_one_line_fact "
-        "is false, google_widget_blocks_clicks is false, and a micro-tool can realistically compete; else 'SKIP'.\n\n"
+        "8. In weakness_reasons, list concise observations grounded strictly in the SERP JSON.\n\n"
         f"Target keyword: {keyword}\n"
         f"SERP JSON:\n{serp_json}\n"
     )
 
 
 def apply_audit_guardrails(
-    audit: SerpAuditResult,
+    audit: SerpAIClassification,
     keyword: str,
+    *,
+    monthly_searches: int | None = None,
 ) -> SerpAuditResult:
-    """Apply big-domain classification upgrades, navigational force-skips, and stale-year invariants."""
+    """Apply big-domain upgrades, navigational overrides, and compute the verdict in Python."""
     kw_lower = keyword.strip().lower()
     is_nav = audit.is_navigational
-    verdict = audit.verdict
 
     upgraded_classes = [
         item.model_copy(update={"category": "big_site_tool"})
@@ -286,25 +362,32 @@ def apply_audit_guardrails(
 
     if kw_lower in config.NAVIGATIONAL_FORCE_SKIP:
         is_nav = True
-        verdict = "SKIP"
 
-    if (
-        has_stale_year(keyword)
-        or not audit.has_clear_tool_intent
-        or is_nav
-        or audit.google_widget_blocks_clicks
-        or audit.answered_by_one_line_fact
-        or (upgraded_classes and compute_competition_score(upgraded_classes) < config.MIN_BUILD_COMPETITION_SCORE)
-    ):
-        verdict = "SKIP"
+    comp_score = compute_competition_score(upgraded_classes) if upgraded_classes else None
+    reasons = list(audit.weakness_reasons)
+    verdict = compute_verdict_from_signals(
+        keyword=keyword,
+        has_clear_tool_intent=audit.has_clear_tool_intent,
+        is_navigational=is_nav,
+        google_widget_blocks_clicks=audit.google_widget_blocks_clicks,
+        answered_by_one_line_fact=audit.answered_by_one_line_fact,
+        competition_score=comp_score,
+        has_classifications=bool(upgraded_classes),
+        monthly_searches=monthly_searches,
+        evaluate_trends_demand=False,
+        reasons_out=reasons,
+    )
 
-    return audit.model_copy(
-        update={
-            "keyword": keyword,
-            "is_navigational": is_nav,
-            "result_classifications": upgraded_classes,
-            "verdict": verdict,
-        }
+    return SerpAuditResult(
+        keyword=keyword,
+        has_clear_tool_intent=audit.has_clear_tool_intent,
+        is_navigational=is_nav,
+        google_widget_blocks_clicks=audit.google_widget_blocks_clicks,
+        answered_by_one_line_fact=audit.answered_by_one_line_fact,
+        result_classifications=upgraded_classes,
+        weakness_reasons=reasons,
+        execution_type=audit.execution_type,
+        verdict=verdict,  # type: ignore[arg-type]
     )
 
 
@@ -319,8 +402,9 @@ def _audit_serp_with_gemini_raw(
     fallback_models: list[str] | None = None,
     exhausted_models: set[str] | None = None,
     model_used_out: list[str] | None = None,
-) -> tuple[SerpAuditResult, SerpAuditResult, bool, Any | None]:
-    """Audit extracted SERP data via Gemini v4 and return `(raw_audit, guarded_audit, cached, client)`."""
+    monthly_searches: int | None = None,
+) -> tuple[SerpAIClassification, SerpAuditResult, bool, Any | None]:
+    """Classify SERP via Gemini v5 (AI only classifies) and compute verdict in Python."""
     serp_md5 = compute_md5(serp_summary)
     fallbacks = list(fallback_models if fallback_models is not None else config.GEMINI_FALLBACK_MODELS)
     for m in dict.fromkeys([model_name, *fallbacks]):
@@ -333,17 +417,22 @@ def _audit_serp_with_gemini_raw(
             }
         )
         if isinstance(envelope, dict) and isinstance(envelope.get("response"), dict):
-            raw_audit = SerpAuditResult.model_validate(envelope["response"])
+            raw_ai = SerpAIClassification.model_validate(envelope["response"])
             if model_used_out is not None:
                 model_used_out.append(str((envelope.get("metadata") or {}).get("model") or m))
-            return raw_audit, apply_audit_guardrails(raw_audit, keyword), True, client
+            return (
+                raw_ai,
+                apply_audit_guardrails(raw_ai, keyword, monthly_searches=monthly_searches),
+                True,
+                client,
+            )
 
     prompt = build_serp_audit_prompt(keyword, serp_summary)
     api_key = gemini_api_key if gemini_api_key is not None else config.get_gemini_api_key()
     used_models: list[str] = []
-    raw_audit, active_client = generate_structured_json(
+    raw_ai, active_client = generate_structured_json(
         prompt=prompt,
-        schema=SerpAuditResult,
+        schema=SerpAIClassification,
         model_name=model_name,
         temperature=0.1,
         api_key=api_key,
@@ -364,11 +453,11 @@ def _audit_serp_with_gemini_raw(
     }
     cache.set(
         actual_cache_key,
-        raw_audit.model_dump(),
+        raw_ai.model_dump(),
         metadata={"model": actual_model, "prompt_version": SERP_AUDIT_PROMPT_VERSION},
     )
-    guarded = apply_audit_guardrails(raw_audit, keyword)
-    return raw_audit, guarded, False, active_client
+    guarded = apply_audit_guardrails(raw_ai, keyword, monthly_searches=monthly_searches)
+    return raw_ai, guarded, False, active_client
 
 
 def audit_serp_with_gemini(
@@ -522,6 +611,7 @@ def _flush_stage3_progress(
         "max_per_industry_cap": max_per_industry,
         "audited_count": len(merged_opportunities),
         "build_count": sum(1 for item in merged_opportunities if item.get("audit", {}).get("verdict") == "BUILD"),
+        "candidate_count": sum(1 for item in merged_opportunities if item.get("audit", {}).get("verdict") == "CANDIDATE"),
         "serper_cache_hits": serper_cache_hits,
         "serper_calls": serper_calls,
         "gemini_cache_hits": gemini_cache_hits,
@@ -576,9 +666,14 @@ def run_serp_audit(
     exhausted_models: set[str] = set()
     new_opportunities: list[dict[str, Any]] = []
 
+    gkp_lookup = load_gkp_metrics()
+
     try:
         for idx, candidate in enumerate(candidates, start=1):
             keyword = candidate["keyword"]
+            cand_monthly = candidate.get("monthly_searches")
+            if cand_monthly is None:
+                cand_monthly = (gkp_lookup.get(str(keyword).strip().lower()) or {}).get("monthly_searches")
             raw_serp, serper_cached = fetch_serper_serp(
                 keyword=keyword,
                 cache=serper_cache,
@@ -602,6 +697,7 @@ def run_serp_audit(
                 client_factory=genai_client_factory,
                 exhausted_models=exhausted_models,
                 model_used_out=audit_models_used,
+                monthly_searches=int(cand_monthly) if cand_monthly is not None else None,
             )
             if gemini_cached:
                 gemini_cache_hits += 1
@@ -615,7 +711,6 @@ def run_serp_audit(
             audit_dict["competition_score"] = comp_score
             audit_dict["weak_serp_score"] = comp_score
             audit_dict["raw_is_navigational"] = raw_audit.is_navigational
-            audit_dict["raw_verdict"] = raw_audit.verdict
             audit_dict["model_used"] = audit_models_used[0] if audit_models_used else config.GEMINI_MODEL
 
             new_opportunities.append(

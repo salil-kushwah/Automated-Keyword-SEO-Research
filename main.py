@@ -550,7 +550,8 @@ def run_pipeline(
         res3 = run_serp_audit(industry=industry)
         results["step3"] = res3
         print(
-            f"[Step 3] Done: audited={res3['audited_count']}, build_verdicts={res3['build_count']}, "
+            f"[Step 3] Done: audited={res3['audited_count']}, "
+            f"candidate_verdicts={res3.get('candidate_count', 0)}, build_verdicts={res3['build_count']}, "
             f"wave2_related={res3['wave2_related_count']} (serper_calls={res3['serper_calls']}, gemini_calls={res3['gemini_calls']})"
         )
 
