@@ -3528,6 +3528,35 @@ def test_serper_ai_overview_detection_and_zero_answer_box_warning(tmp_path: Path
     assert res_ok["answer_box_warning"] is False
 
 
+def test_sitemap_miner_shares_domain_limit_fairly_across_industries() -> None:
+    """Item 13: MAX_SITEMAP_DOMAINS is shared round-robin across industries so early ones don't starve later ones."""
+    from collections import Counter
+
+    opps = []
+    for ind in ("dev_ai", "infra_dns", "fintech_freelance", "trades_diy", "audio_video"):
+        opps.append(
+            {
+                "keyword": f"{ind} seed tool",
+                "industry": ind,
+                "top_domains": [f"{ind}-site{i}.example" for i in range(1, 15)],
+                "audit": {"verdict": "CANDIDATE"},
+            }
+        )
+
+    selected, skipped = collect_sitemap_candidate_domains(opps, industry="all", max_domains=25)
+    assert skipped == 0
+    assert len(selected) == 25
+    counts = Counter(item["industry"] for item in selected)
+    assert dict(counts) == {
+        "dev_ai": 5,
+        "infra_dns": 5,
+        "fintech_freelance": 5,
+        "trades_diy": 5,
+        "audio_video": 5,
+    }
+
+
+
 
 
 

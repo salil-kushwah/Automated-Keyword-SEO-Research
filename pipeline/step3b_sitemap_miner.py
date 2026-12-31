@@ -6,6 +6,7 @@ import json
 import re
 import time
 import xml.etree.ElementTree as ET
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,10 +38,10 @@ def collect_sitemap_candidate_domains(
     max_domains: int = config.MAX_SITEMAP_DOMAINS,
     skip_domains: set[str] | frozenset[str] | None = None,
 ) -> tuple[list[dict[str, str]], int]:
-    """Collect up to `max_domains` unique indie domains from `BUILD` verdicts."""
-    seen_roots: set[str] = set()
+    """Collect up to `max_domains` unique indie domains, shared round-robin across industries."""
+    by_industry: dict[str, deque[tuple[str, str]]] = defaultdict(deque)
+    seen_per_industry: dict[str, set[str]] = defaultdict(set)
     skipped_count = 0
-    selected: list[dict[str, str]] = []
 
     for opp in opportunities:
         ind = str(opp.get("industry") or "general")
@@ -56,12 +57,35 @@ def collect_sitemap_candidate_domains(
                 skipped_count += 1
                 continue
             root = _normalize_host(raw_host)
-            if root in seen_roots:
+            if root in seen_per_industry[ind]:
                 continue
-            seen_roots.add(root)
-            selected.append({"domain": raw_host, "industry": ind})
-            if len(selected) >= max_domains:
+            seen_per_industry[ind].add(root)
+            by_industry[ind].append((raw_host, root))
+
+    selected: list[dict[str, str]] = []
+    picked_roots: set[str] = set()
+    industry_keys = list(by_industry.keys())
+
+    while industry_keys and (max_domains <= 0 or len(selected) < max_domains):
+        next_keys: list[str] = []
+        for ind in industry_keys:
+            queue = by_industry[ind]
+            picked = False
+            while queue:
+                raw_host, root = queue.popleft()
+                if root in picked_roots:
+                    continue
+                picked_roots.add(root)
+                selected.append({"domain": raw_host, "industry": ind})
+                picked = True
+                break
+            if queue:
+                next_keys.append(ind)
+            if max_domains > 0 and len(selected) >= max_domains:
                 return selected, skipped_count
+            if not picked and not queue:
+                continue
+        industry_keys = next_keys
 
     return selected, skipped_count
 
