@@ -3451,6 +3451,84 @@ def test_general_brand_concentration_and_exact_match_review_without_hardcoding()
     assert "cargo-planner.com" in by_kw["cargo planner"]["review_reason"]
 
 
+def test_serper_ai_overview_detection_and_zero_answer_box_warning(tmp_path: Path) -> None:
+    """Item 12: Record Serper AI Overview as yes/no/unknown and warn if whole run finds 0 answer boxes."""
+    assert extract_serp_summary({"aiOverview": {"text": "Summary"}, "organic": []})["has_ai_overview"] == "yes"
+    assert extract_serp_summary({"ai_overview": None, "organic": []})["has_ai_overview"] == "no"
+    assert extract_serp_summary({"aiOverview": {}, "organic": []})["has_ai_overview"] == "no"
+    assert extract_serp_summary({"organic": []})["has_ai_overview"] == "unknown"
+
+    trend_path = tmp_path / "2_trends.json"
+    out_path = tmp_path / "3_audited.json"
+    wave2_path = tmp_path / "3b_wave2.json"
+    trend_path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {"schema_version": config.DATA_SCHEMA_VERSION, "keyword": "kw yes aio", "industry": "dev_ai", "normalized_interest": 20.0, "cross_industry_interest": 20.0},
+                    {"schema_version": config.DATA_SCHEMA_VERSION, "keyword": "kw no aio", "industry": "dev_ai", "normalized_interest": 20.0, "cross_industry_interest": 20.0},
+                    {"schema_version": config.DATA_SCHEMA_VERSION, "keyword": "kw unknown aio", "industry": "dev_ai", "normalized_interest": 20.0, "cross_industry_interest": 20.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mock_session = MagicMock()
+    mock_session.post.side_effect = [
+        MagicMock(json=lambda: {"aiOverview": {"text": "AI answer"}, "organic": [{"position": 1, "link": "https://a.example/1"}]}),
+        MagicMock(json=lambda: {"aiOverview": None, "organic": [{"position": 1, "link": "https://b.example/1"}]}),
+        MagicMock(json=lambda: {"organic": [{"position": 1, "link": "https://c.example/1"}]}),
+    ]
+    mock_genai = MagicMock()
+    mock_genai.models.generate_content.side_effect = lambda *, model, contents, config: SimpleNamespace(
+        parsed=_make_v3_audit(contents.split("Target keyword: ")[1].splitlines()[0].strip(), verdict="BUILD"),
+        text=_make_v3_audit(contents.split("Target keyword: ")[1].splitlines()[0].strip(), verdict="BUILD").model_dump_json(),
+    )
+
+    with pytest.warns(UserWarning, match="Zero answer boxes"):
+        res_warn = run_serp_audit(
+            input_path=trend_path,
+            output_path=out_path,
+            wave2_output_path=wave2_path,
+            cache_dir=tmp_path / "cache1",
+            serper_api_key="test-key",
+            gemini_api_key="test-key",
+            session=mock_session,
+            genai_client_factory=lambda _k: mock_genai,
+            gemini_delay_sec=0.0,
+        )
+    assert res_warn["answer_box_count"] == 0
+    assert res_warn["answer_box_warning"] is True
+    assert res_warn["ai_overview_yes_count"] == 1
+
+    df = rank_opportunities_dataframe(res_warn["opportunities"])
+    aio_by_kw = dict(zip(df["keyword"], df["has_ai_overview"]))
+    assert aio_by_kw == {"kw yes aio": "yes", "kw no aio": "no", "kw unknown aio": "unknown"}
+
+    # When at least one answerBox is found, no warning is triggered.
+    mock_session2 = MagicMock()
+    mock_session2.post.side_effect = [
+        MagicMock(json=lambda: {"answerBox": {"answer": "42"}, "organic": [{"position": 1, "link": "https://a.example/1"}]}),
+        MagicMock(json=lambda: {"organic": [{"position": 1, "link": "https://b.example/1"}]}),
+        MagicMock(json=lambda: {"organic": [{"position": 1, "link": "https://c.example/1"}]}),
+    ]
+    res_ok = run_serp_audit(
+        input_path=trend_path,
+        output_path=tmp_path / "3_ok.json",
+        wave2_output_path=tmp_path / "3b_ok.json",
+        cache_dir=tmp_path / "cache2",
+        serper_api_key="test-key",
+        gemini_api_key="test-key",
+        session=mock_session2,
+        genai_client_factory=lambda _k: mock_genai,
+        gemini_delay_sec=0.0,
+    )
+    assert res_ok["answer_box_count"] == 1
+    assert res_ok["answer_box_warning"] is False
+
+
+
 
 
 

@@ -499,6 +499,7 @@ def rank_opportunities_dataframe(
         "trend_slope_value",
         "has_answer_box",
         "has_knowledge_graph",
+        "has_ai_overview",
         "needs_review",
         "review_reason",
         "weakness_reasons",
@@ -616,6 +617,9 @@ def rank_opportunities_dataframe(
             "trend_slope_value": float(item.get("trend_slope_value", 0.0)),
             "has_answer_box": bool(item.get("has_answer_box", False)),
             "has_knowledge_graph": bool(item.get("has_knowledge_graph", False)),
+            "has_ai_overview": str(item.get("has_ai_overview") or "unknown").lower()
+            if str(item.get("has_ai_overview") or "unknown").lower() in {"yes", "no", "unknown"}
+            else "unknown",
             "needs_review": bool(
                 item.get("needs_review", False)
                 or audit.get("needs_review", False)

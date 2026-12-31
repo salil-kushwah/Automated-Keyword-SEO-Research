@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import warnings
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -216,10 +217,21 @@ def extract_serp_summary(
 
     answer_box = serper_payload.get("answerBox")
     knowledge_graph = serper_payload.get("knowledgeGraph")
+    ai_overview_key = next(
+        (k for k in ("aiOverview", "ai_overview", "aiOverviewData") if k in serper_payload),
+        None,
+    )
+    if ai_overview_key is None:
+        has_ai_overview = "unknown"
+        ai_overview_val = None
+    else:
+        ai_overview_val = serper_payload.get(ai_overview_key)
+        has_ai_overview = "yes" if ai_overview_val else "no"
 
     summary: dict[str, Any] = {
         "has_answer_box": bool(answer_box),
         "has_knowledge_graph": bool(knowledge_graph),
+        "has_ai_overview": has_ai_overview,
         "organic_results": organic_top,
     }
     if isinstance(answer_box, dict) and answer_box:
@@ -234,6 +246,14 @@ def extract_serp_summary(
             for k in ("title", "type", "description")
             if knowledge_graph.get(k) is not None
         }
+    if isinstance(ai_overview_val, dict) and ai_overview_val:
+        summary["ai_overview"] = {
+            k: ai_overview_val.get(k)
+            for k in ("title", "text", "snippet", "markdown", "textBlocks")
+            if ai_overview_val.get(k) is not None
+        }
+    elif isinstance(ai_overview_val, str) and ai_overview_val.strip():
+        summary["ai_overview"] = {"text": ai_overview_val.strip()}
     return summary
 
 
@@ -363,8 +383,8 @@ def build_serp_audit_prompt(keyword: str, serp_summary: dict[str, Any]) -> str:
         "are NOT navigational (set is_navigational=false), even if an official brand page or exact-match generic domain appears.\n"
         "5. Set answered_by_one_line_fact=true if the query is answered by a simple one-line fact, "
         "definition, or single static number.\n"
-        "6. Set google_widget_blocks_clicks=true if has_answer_box or has_knowledge_graph satisfies "
-        "the query directly on Google.\n"
+        "6. Set google_widget_blocks_clicks=true if has_answer_box, has_knowledge_graph, or has_ai_overview=='yes' "
+        "satisfies the query directly on Google.\n"
         "7. Classify execution_type as 'Client-Side' (pure browser JS/WASM) or 'Oracle-Backend' (DNS/SSL/API server needed).\n"
         "8. In weakness_reasons, list concise observations grounded strictly in the SERP JSON.\n\n"
         f"Target keyword: {keyword}\n"
@@ -666,6 +686,12 @@ def _flush_stage3_progress(
     }
     atomic_write_json(wave2_file, wave2_payload)
 
+    answer_box_count = sum(1 for item in new_opportunities if item.get("has_answer_box"))
+    ai_overview_yes_count = sum(
+        1 for item in new_opportunities if item.get("has_ai_overview") == "yes"
+    )
+    answer_box_warning = bool(new_opportunities) and answer_box_count == 0
+
     payload: dict[str, Any] = {
         "schema_version": config.DATA_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -674,6 +700,9 @@ def _flush_stage3_progress(
         "audited_count": len(merged_opportunities),
         "build_count": sum(1 for item in merged_opportunities if item.get("audit", {}).get("verdict") == "BUILD"),
         "candidate_count": sum(1 for item in merged_opportunities if item.get("audit", {}).get("verdict") == "CANDIDATE"),
+        "answer_box_count": answer_box_count,
+        "answer_box_warning": answer_box_warning,
+        "ai_overview_yes_count": ai_overview_yes_count,
         "serper_cache_hits": serper_cache_hits,
         "serper_calls": serper_calls,
         "gemini_cache_hits": gemini_cache_hits,
@@ -787,6 +816,7 @@ def run_serp_audit(
                     "industry": str(candidate.get("industry") or "general"),
                     "has_answer_box": serp_summary["has_answer_box"],
                     "has_knowledge_graph": serp_summary["has_knowledge_graph"],
+                    "has_ai_overview": serp_summary["has_ai_overview"],
                     "top_domains": [r["domain"] for r in serp_summary["organic_results"] if r.get("domain")],
                     "organic_results": serp_summary["organic_results"],
                     "related_searches": serp_extras["related_searches"],
@@ -827,7 +857,7 @@ def run_serp_audit(
             )
         raise
 
-    return _flush_stage3_progress(
+    final_payload = _flush_stage3_progress(
         out_file=out_file,
         wave2_file=wave2_file,
         new_opportunities=new_opportunities,
@@ -838,3 +868,11 @@ def run_serp_audit(
         gemini_cache_hits=gemini_cache_hits,
         gemini_calls=gemini_calls,
     )
+    if final_payload.get("answer_box_warning"):
+        warn_msg = (
+            f"Zero answer boxes found across {len(new_opportunities)} audited SERPs; "
+            "this suggests an answer-box detection problem or changed SERP response format."
+        )
+        print(f"  [Step 3] WARNING: {warn_msg}", flush=True)
+        warnings.warn(warn_msg, UserWarning, stacklevel=2)
+    return final_payload
