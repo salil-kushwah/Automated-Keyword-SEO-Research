@@ -31,17 +31,38 @@ def _load_existing_items(existing_path: Path, list_key: str) -> list[dict[str, A
     return [item for item in items if isinstance(item, dict)]
 
 
+def filter_compatible_records(
+    records: list[dict[str, Any]],
+    expected_schema_version: int | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Keep only records matching `expected_schema_version`; return `(kept, excluded_count)`."""
+    if expected_schema_version is None:
+        return list(records), 0
+    kept = [rec for rec in records if rec.get("schema_version") == expected_schema_version]
+    return kept, len(records) - len(kept)
+
+
 def upsert_records(
     existing_path: Path,
     *,
     list_key: str,
     new_records: list[dict[str, Any]],
     key_field: str = "keyword",
+    expected_schema_version: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Upsert `new_records` into `existing_path[list_key]` without dropping unreached rows."""
+    """Upsert `new_records` into `existing_path[list_key]`, dropping outdated schema rows."""
     existing_items = _load_existing_items(existing_path, list_key=list_key)
+    compatible_existing, excluded = filter_compatible_records(
+        existing_items, expected_schema_version=expected_schema_version
+    )
+    if excluded > 0:
+        print(
+            f"[Storage] Excluded {excluded} outdated record(s) from {existing_path.name} "
+            f"(expected schema_version={expected_schema_version}).",
+            flush=True,
+        )
     by_key: dict[str, dict[str, Any]] = {}
-    for item in existing_items:
+    for item in compatible_existing:
         k = str(item.get(key_field) or "").strip().lower()
         if k:
             by_key[k] = item
@@ -60,22 +81,33 @@ def merge_industry_records(
     industry: str,
     key_field: str = "keyword",
     partial: bool = False,
+    expected_schema_version: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Merge industry records safely: partial runs upsert without dropping unreached rows."""
+    """Merge industry records safely while dropping outdated schema rows."""
     if partial:
         return upsert_records(
             existing_path,
             list_key=list_key,
             new_records=new_records,
             key_field=key_field,
+            expected_schema_version=expected_schema_version,
         )
     if industry == "all" or not existing_path.exists():
         return list(new_records)
 
     existing_items = _load_existing_items(existing_path, list_key=list_key)
+    compatible_existing, excluded = filter_compatible_records(
+        existing_items, expected_schema_version=expected_schema_version
+    )
+    if excluded > 0:
+        print(
+            f"[Storage] Excluded {excluded} outdated record(s) from {existing_path.name} "
+            f"(expected schema_version={expected_schema_version}).",
+            flush=True,
+        )
     preserved = [
         item
-        for item in existing_items
+        for item in compatible_existing
         if str(item.get("industry") or "general") != industry
     ]
 

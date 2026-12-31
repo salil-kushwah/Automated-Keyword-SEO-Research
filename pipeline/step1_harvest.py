@@ -181,6 +181,7 @@ def _record_suggestions(
 
         if suggestion not in dedup:
             dedup[suggestion] = {
+                "schema_version": config.DATA_SCHEMA_VERSION,
                 "keyword": suggestion,
                 "industry": industry,
                 "seed": seed,
@@ -305,6 +306,7 @@ def run_harvest(
         list_key="keywords",
         new_records=new_keywords,
         industry=industry,
+        expected_schema_version=config.DATA_SCHEMA_VERSION,
     )
     keywords = sorted(merged_keywords, key=lambda row: (str(row.get("industry") or "general"), row["keyword"]))
     by_industry: dict[str, int] = defaultdict(int)
@@ -312,6 +314,7 @@ def run_harvest(
         by_industry[str(row.get("industry") or "general")] += 1
 
     payload: dict[str, Any] = {
+        "schema_version": config.DATA_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "industry_filter": industry,
         "deep_mode": deep,

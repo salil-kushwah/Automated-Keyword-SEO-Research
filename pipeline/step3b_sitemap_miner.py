@@ -288,6 +288,7 @@ def run_sitemap_miner(
             seen_keywords.add(kw)
             mined_keywords.append(
                 {
+                    "schema_version": config.DATA_SCHEMA_VERSION,
                     "keyword": kw,
                     "industry": ind,
                     "source_domain": domain,
@@ -305,8 +306,10 @@ def run_sitemap_miner(
         list_key="keywords",
         new_records=mined_keywords,
         industry=industry,
+        expected_schema_version=config.DATA_SCHEMA_VERSION,
     )
     payload: dict[str, Any] = {
+        "schema_version": config.DATA_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "industry_filter": industry,
         "domains_checked": len(domains),

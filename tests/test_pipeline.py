@@ -641,6 +641,7 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
 
     opportunities = [
         {
+            "schema_version": config.DATA_SCHEMA_VERSION,
             "keyword": "widget blocked calc",
             "industry": "dev_ai",
             "normalized_interest": 80.0,
@@ -657,6 +658,7 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
             "audit": _make_v3_audit("widget blocked calc", verdict="SKIP", google_widget_blocks_clicks=True).model_dump(),
         },
         {
+            "schema_version": config.DATA_SCHEMA_VERSION,
             "keyword": "stripe fee calculator",
             "industry": "fintech_freelance",
             "normalized_interest": 50.0,
@@ -673,6 +675,7 @@ def test_step4_ranking_and_blueprint_export(tmp_path: Path) -> None:
             "audit": _make_v3_audit("stripe fee calculator", verdict="BUILD", categories=["forum", "article", "article"]).model_dump(),
         },
         {
+            "schema_version": config.DATA_SCHEMA_VERSION,
             "keyword": "bulk dns checker",
             "industry": "infra_dns",
             "normalized_interest": 30.0,
@@ -810,6 +813,7 @@ def test_step4_empty_build_df_and_rebalanced_weights(tmp_path: Path) -> None:
             {
                 "opportunities": [
                     {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
                         "keyword": "blocked calc",
                         "normalized_interest": 60.0,
                         "avg_interest": 60.0,
@@ -1262,8 +1266,8 @@ def test_single_industry_preserves_other_industries_across_steps(
         json.dumps(
             {
                 "keywords": [
-                    {"keyword": "jwt decoder online", "industry": "dev_ai", "seed": "jwt", "modifier": "online"},
-                    {"keyword": "old infra tool", "industry": "infra_dns", "seed": "dmarc", "modifier": "checker"},
+                    {"schema_version": config.DATA_SCHEMA_VERSION, "keyword": "jwt decoder online", "industry": "dev_ai", "seed": "jwt", "modifier": "online"},
+                    {"schema_version": config.DATA_SCHEMA_VERSION, "keyword": "old infra tool", "industry": "infra_dns", "seed": "dmarc", "modifier": "checker"},
                 ]
             }
         ),
@@ -1274,6 +1278,7 @@ def test_single_industry_preserves_other_industries_across_steps(
             {
                 "candidates": [
                     {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
                         "keyword": "jwt decoder online",
                         "industry": "dev_ai",
                         "normalized_interest": 60.0,
@@ -1282,6 +1287,7 @@ def test_single_industry_preserves_other_industries_across_steps(
                         "trend_slope": "stable",
                     },
                     {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
                         "keyword": "old infra tool",
                         "industry": "infra_dns",
                         "normalized_interest": 35.0,
@@ -1299,6 +1305,7 @@ def test_single_industry_preserves_other_industries_across_steps(
             {
                 "opportunities": [
                     {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
                         "keyword": "jwt decoder online",
                         "industry": "dev_ai",
                         "normalized_interest": 60.0,
@@ -1329,7 +1336,7 @@ def test_single_industry_preserves_other_industries_across_steps(
         json.dumps(
             {
                 "keywords": [
-                    {"keyword": "jwt payload viewer", "industry": "dev_ai", "parent_keyword": "jwt decoder online", "source": "serper_related"}
+                    {"schema_version": config.DATA_SCHEMA_VERSION, "keyword": "jwt payload viewer", "industry": "dev_ai", "parent_keyword": "jwt decoder online", "source": "serper_related"}
                 ]
             }
         ),
@@ -1339,7 +1346,7 @@ def test_single_industry_preserves_other_industries_across_steps(
         json.dumps(
             {
                 "keywords": [
-                    {"keyword": "jwt header inspector", "industry": "dev_ai", "source_domain": "jwtforum.example"}
+                    {"schema_version": config.DATA_SCHEMA_VERSION, "keyword": "jwt header inspector", "industry": "dev_ai", "source_domain": "jwtforum.example"}
                 ]
             }
         ),
@@ -1564,6 +1571,7 @@ def test_low_demand_stale_year_and_industry_rpm_tier(
         if extra_audit:
             audit.update(extra_audit)
         return {
+            "schema_version": config.DATA_SCHEMA_VERSION,
             "keyword": kw,
             "industry": ind,
             "normalized_interest": norm,
@@ -2102,12 +2110,14 @@ def test_step3_full_and_interrupted_runs_preserve_existing_rows(tmp_path: Path) 
             {
                 "opportunities": [
                     {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
                         "keyword": "wave2 hidden tool",
                         "industry": "dev_ai",
                         "source": "wave2",
                         "audit": _make_v3_audit("wave2 hidden tool", verdict="BUILD").model_dump(),
                     },
                     {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
                         "keyword": "unreached infra row",
                         "industry": "infra_dns",
                         "audit": _make_v3_audit("unreached infra row", verdict="BUILD").model_dump(),
@@ -2234,6 +2244,7 @@ def test_percentile_demand_no_cap_above_100_and_200() -> None:
     """Fix 2: Demand points scale by percentile rank among BUILD candidates with zero caps."""
     opps = [
         {
+            "schema_version": config.DATA_SCHEMA_VERSION,
             "keyword": f"tool val {val}",
             "industry": "dev_ai",
             "normalized_interest": val,
@@ -2324,7 +2335,7 @@ def test_measure_pair_ratio_empty_series_and_anchor_429_propagates_partial(
         encoding="utf-8",
     )
     out_path.write_text(
-        json.dumps({"candidates": [{"keyword": "existing row", "industry": "infra_dns", "cross_industry_interest": 30.0}]}),
+        json.dumps({"candidates": [{"schema_version": config.DATA_SCHEMA_VERSION, "keyword": "existing row", "industry": "infra_dns", "cross_industry_interest": 30.0}]}),
         encoding="utf-8",
     )
 
@@ -2385,6 +2396,7 @@ def test_competition_score_floor_forces_skip_in_guardrails_and_ranking() -> None
     df = rank_opportunities_dataframe(
         [
             {
+                "schema_version": config.DATA_SCHEMA_VERSION,
                 "keyword": "percentage calc",
                 "industry": "dev_ai",
                 "normalized_interest": 80.0,
@@ -2617,8 +2629,8 @@ def test_canonicalize_singularizes_izes_azes_ozes_and_wave2_merge(tmp_path: Path
 
     w1 = tmp_path / "3_audited.json"
     w2 = tmp_path / "3_wave2.json"
-    w1.write_text(json.dumps({"opportunities": [{"keyword": "tool a", "audit": {"verdict": "SKIP"}}]}), encoding="utf-8")
-    w2.write_text(json.dumps({"opportunities": [{"keyword": "tool a", "audit": {"verdict": "BUILD"}}]}), encoding="utf-8")
+    w1.write_text(json.dumps({"opportunities": [{"schema_version": config.DATA_SCHEMA_VERSION, "keyword": "tool a", "audit": {"verdict": "SKIP"}}]}), encoding="utf-8")
+    w2.write_text(json.dumps({"opportunities": [{"schema_version": config.DATA_SCHEMA_VERSION, "keyword": "tool a", "audit": {"verdict": "BUILD"}}]}), encoding="utf-8")
     merged = cli.merge_audited_opportunities(w1, w2)
     assert merged["build_count"] == 1
     assert merged["opportunities"][0]["audit"]["verdict"] == "BUILD"
@@ -2674,6 +2686,7 @@ def test_domain_strength_counts_for_all_result_categories() -> None:
     df = rank_opportunities_dataframe(
         [
             {
+                "schema_version": config.DATA_SCHEMA_VERSION,
                 "keyword": "quarterly tax rules",
                 "industry": "fintech_freelance",
                 "normalized_interest": 50.0,
@@ -2763,6 +2776,129 @@ def test_cache_ttl_expiry_per_source_and_serper_num_key(
     raw.pop("cached_at", None)
     p.write_text(json.dumps(raw), encoding="utf-8")
     assert ac_cache.get("no ts") is None
+
+
+def test_schema_version_excludes_outdated_rows_from_storage_and_ranking(tmp_path: Path) -> None:
+    """Item 5: Storage merging and Step 4 ranking exclude unversioned or outdated schema rows."""
+    from utils.storage import merge_industry_records, upsert_records
+
+    audited_path = tmp_path / "3_audited.json"
+    audited_path.write_text(
+        json.dumps(
+            {
+                "opportunities": [
+                    {
+                        "keyword": "legacy unversioned tool",
+                        "industry": "dev_ai",
+                        "normalized_interest": 99.0,
+                        "audit": {"keyword": "legacy unversioned tool", "weak_serp_score": 9, "verdict": "BUILD"},
+                    },
+                    {
+                        "schema_version": 1,
+                        "keyword": "old v1 tool",
+                        "industry": "infra_dns",
+                        "normalized_interest": 88.0,
+                        "audit": _make_v3_audit("old v1 tool", verdict="BUILD").model_dump(),
+                    },
+                    {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
+                        "keyword": "current v2 dev tool",
+                        "industry": "dev_ai",
+                        "normalized_interest": 50.0,
+                        "cross_industry_interest": 50.0,
+                        "trend_slope": "stable",
+                        "audit": _make_v3_audit("current v2 dev tool", verdict="BUILD").model_dump(),
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) Step 4 ranking drops unversioned & v1 rows, ranking only current schema_version rows.
+    raw_opps = json.loads(audited_path.read_text(encoding="utf-8"))["opportunities"]
+    df = rank_opportunities_dataframe(raw_opps)
+    assert list(df["keyword"]) == ["current v2 dev tool"]
+
+    csv_path = tmp_path / "winning_tools.csv"
+    md_path = tmp_path / "site_blueprint.md"
+    bp_res = run_cluster_and_export(
+        input_path=audited_path,
+        csv_output_path=csv_path,
+        blueprint_output_path=md_path,
+        cache_dir=tmp_path / "cache",
+        gemini_api_key="test-key",
+        genai_client_factory=lambda _k: MagicMock(
+            models=MagicMock(
+                generate_content=MagicMock(
+                    return_value=SimpleNamespace(
+                        parsed=SiteBlueprint(
+                            executive_summary="Current rows only.",
+                            top_recommended_hub="Dev Hub",
+                            clusters=[
+                                NicheCluster(
+                                    niche_name="Dev Hub",
+                                    site_concept="Static tools",
+                                    target_audience="Devs",
+                                    primary_rpm_tier="High",
+                                    monetization_strategy="Ads",
+                                    shared_architecture="Static HTML",
+                                    internal_linking_strategy="Cross-links",
+                                    tools=[
+                                        BlueprintToolPlan(
+                                            keyword="current v2 dev tool",
+                                            tool_name="Current Dev Tool",
+                                            url_slug="/current-dev-tool",
+                                            page_title="Current Dev Tool",
+                                            execution_type="Client-Side",
+                                            mvp_scope="MVP",
+                                            differentiator="Forum #1",
+                                        )
+                                    ],
+                                )
+                            ],
+                            recommended_build_order=["current v2 dev tool"],
+                        ),
+                        text="",
+                    )
+                )
+            )
+        ),
+    )
+    assert bp_res["excluded_outdated_count"] == 2
+    assert list(pd.read_csv(csv_path)["keyword"]) == ["current v2 dev tool"]
+
+    # 2) storage.upsert_records & merge_industry_records also drop outdated rows on rerun.
+    upserted = upsert_records(
+        audited_path,
+        list_key="opportunities",
+        new_records=[
+            {
+                "schema_version": config.DATA_SCHEMA_VERSION,
+                "keyword": "new v2 tool",
+                "industry": "infra_dns",
+                "audit": _make_v3_audit("new v2 tool", verdict="BUILD").model_dump(),
+            }
+        ],
+        expected_schema_version=config.DATA_SCHEMA_VERSION,
+    )
+    assert {r["keyword"] for r in upserted} == {"current v2 dev tool", "new v2 tool"}
+
+    merged = merge_industry_records(
+        audited_path,
+        list_key="opportunities",
+        new_records=[
+            {
+                "schema_version": config.DATA_SCHEMA_VERSION,
+                "keyword": "new v2 infra",
+                "industry": "infra_dns",
+            }
+        ],
+        industry="infra_dns",
+        expected_schema_version=config.DATA_SCHEMA_VERSION,
+    )
+    assert {r["keyword"] for r in merged} == {"current v2 dev tool", "new v2 infra"}
+
 
 
 

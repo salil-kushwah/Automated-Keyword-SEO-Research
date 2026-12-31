@@ -18,6 +18,7 @@ from pipeline.step3_serp_audit import compute_competition_score
 from utils.cache import DiskCache, compute_md5
 from utils.filters import canonicalize_for_dedup, has_stale_year
 from utils.llm import default_genai_client_factory, generate_structured_json
+from utils.storage import filter_compatible_records
 
 BLUEPRINT_PROMPT_VERSION = "v3"
 
@@ -310,8 +311,12 @@ def _evaluate_verdict(
     return verdict, is_nav, reasons
 
 
-def rank_opportunities_dataframe(opportunities: list[dict[str, Any]]) -> pd.DataFrame:
-    """Deduplicate, filter, percentile-score, and flatten opportunities into a ranked DataFrame."""
+def rank_opportunities_dataframe(
+    opportunities: list[dict[str, Any]],
+    *,
+    expected_schema_version: int | None = config.DATA_SCHEMA_VERSION,
+) -> pd.DataFrame:
+    """Deduplicate, exclude outdated schema rows, percentile-score, and rank opportunities."""
     columns = [
         "rank",
         "keyword",
@@ -339,10 +344,19 @@ def rank_opportunities_dataframe(opportunities: list[dict[str, Any]]) -> pd.Data
         "seed",
         "modifier",
     ]
-    if not opportunities:
+    compatible_opps, excluded_count = filter_compatible_records(
+        opportunities, expected_schema_version=expected_schema_version
+    )
+    if excluded_count > 0:
+        print(
+            f"[Step 4] Excluded {excluded_count} outdated opportunity row(s) "
+            f"(expected schema_version={expected_schema_version}).",
+            flush=True,
+        )
+    if not compatible_opps:
         return pd.DataFrame(columns=columns)
 
-    deduped = merge_duplicate_opportunities(opportunities)
+    deduped = merge_duplicate_opportunities(compatible_opps)
     verdict_priority_map = {"BUILD": 3, "LOW_DEMAND": 2, "UNKNOWN_DEMAND": 1, "SKIP": 0}
     rows: list[dict[str, Any]] = []
 
@@ -696,7 +710,12 @@ def run_cluster_and_export(
 
     # Load all industries from audited file so CSV preserves every industry cleanly.
     all_opportunities = _load_audited_opportunities(in_file, industry="all")
-    ranked_df = rank_opportunities_dataframe(all_opportunities)
+    compatible_opps, excluded_outdated_count = filter_compatible_records(
+        all_opportunities, expected_schema_version=config.DATA_SCHEMA_VERSION
+    )
+    ranked_df = rank_opportunities_dataframe(
+        all_opportunities, expected_schema_version=config.DATA_SCHEMA_VERSION
+    )
 
     csv_file.parent.mkdir(parents=True, exist_ok=True)
     ranked_df.to_csv(csv_file, index=False, encoding="utf-8")
@@ -725,7 +744,9 @@ def run_cluster_and_export(
     md_file.write_text(markdown, encoding="utf-8")
 
     return {
+        "schema_version": config.DATA_SCHEMA_VERSION,
         "total_ranked": len(ranked_df),
+        "excluded_outdated_count": excluded_outdated_count,
         "total_build": len(build_df),
         "total_low_demand": int((ranked_df["verdict"] == "LOW_DEMAND").sum()),
         "total_unknown_demand": int((ranked_df["verdict"] == "UNKNOWN_DEMAND").sum()),

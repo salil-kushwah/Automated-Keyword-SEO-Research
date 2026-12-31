@@ -465,6 +465,7 @@ def collect_wave2_related_keywords(
             seen.add(clean)
             wave2.append(
                 {
+                    "schema_version": config.DATA_SCHEMA_VERSION,
                     "keyword": clean,
                     "industry": industry,
                     "parent_keyword": parent_kw,
@@ -491,14 +492,17 @@ def _flush_stage3_progress(
         out_file,
         list_key="opportunities",
         new_records=new_opportunities,
+        expected_schema_version=config.DATA_SCHEMA_VERSION,
     )
     new_wave2 = collect_wave2_related_keywords(new_opportunities)
     merged_wave2 = upsert_records(
         wave2_file,
         list_key="keywords",
         new_records=new_wave2,
+        expected_schema_version=config.DATA_SCHEMA_VERSION,
     )
     wave2_payload = {
+        "schema_version": config.DATA_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "industry_filter": industry,
         "total_keywords": len(merged_wave2),
@@ -507,6 +511,7 @@ def _flush_stage3_progress(
     atomic_write_json(wave2_file, wave2_payload)
 
     payload: dict[str, Any] = {
+        "schema_version": config.DATA_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "industry_filter": industry,
         "max_per_industry_cap": max_per_industry,
@@ -608,6 +613,7 @@ def run_serp_audit(
             new_opportunities.append(
                 {
                     **candidate,
+                    "schema_version": config.DATA_SCHEMA_VERSION,
                     "industry": str(candidate.get("industry") or "general"),
                     "has_answer_box": serp_summary["has_answer_box"],
                     "has_knowledge_graph": serp_summary["has_knowledge_graph"],

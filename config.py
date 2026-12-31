@@ -15,6 +15,9 @@ DATA_DIR = BASE_DIR / "data"
 CACHE_DIR = DATA_DIR / "cache"
 OUTPUT_DIR = BASE_DIR / "output"
 
+# Schema version for persisted keyword/opportunity artifacts (excludes older/unversioned rows on rerun/ranking).
+DATA_SCHEMA_VERSION = 2
+
 # Per-source disk cache max age in days (`None` disables TTL expiry).
 CACHE_MAX_AGE_DAYS: dict[str, int | None] = {
     "autocomplete": 30,

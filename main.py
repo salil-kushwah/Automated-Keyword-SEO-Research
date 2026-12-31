@@ -35,7 +35,7 @@ from pipeline.step4_cluster_export import (
     run_cluster_and_export,
 )
 from utils.cache import DiskCache, compute_md5
-from utils.storage import atomic_write_json
+from utils.storage import atomic_write_json, filter_compatible_records
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -116,6 +116,7 @@ def load_wave2_candidates(
             seen_wave2.add(kw)
             merged.append(
                 {
+                    "schema_version": config.DATA_SCHEMA_VERSION,
                     "keyword": kw,
                     "industry": ind,
                     "seed": item.get("parent_keyword") or item.get("source_domain") or "",
@@ -142,18 +143,27 @@ def merge_audited_opportunities(
         else {"opportunities": []}
     )
 
+    w1_items, _ = filter_compatible_records(
+        [o for o in wave1_data.get("opportunities", []) if isinstance(o, dict)],
+        expected_schema_version=config.DATA_SCHEMA_VERSION,
+    )
+    w2_items, _ = filter_compatible_records(
+        [o for o in wave2_data.get("opportunities", []) if isinstance(o, dict)],
+        expected_schema_version=config.DATA_SCHEMA_VERSION,
+    )
     by_kw: dict[str, dict[str, Any]] = {}
-    for opp in wave1_data.get("opportunities", []):
+    for opp in w1_items:
         kw = str(opp.get("keyword") or "").strip().lower()
         if kw:
             by_kw[kw] = opp
-    for opp in wave2_data.get("opportunities", []):
+    for opp in w2_items:
         kw = str(opp.get("keyword") or "").strip().lower()
         if kw:
             by_kw[kw] = opp
 
     merged_list = list(by_kw.values())
     merged_payload = {
+        "schema_version": config.DATA_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "audited_count": len(merged_list),
         "build_count": sum(

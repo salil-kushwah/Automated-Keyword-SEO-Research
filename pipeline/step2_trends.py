@@ -752,6 +752,7 @@ def _evaluate_batches(
             for item in batch:
                 kw = item["keyword"]
                 evaluated_map[kw] = {
+                    "schema_version": config.DATA_SCHEMA_VERSION,
                     "keyword": kw,
                     "industry": item.get("industry", "general"),
                     "seed": item.get("seed", ""),
@@ -914,6 +915,7 @@ def _evaluate_batches(
 
             max_candidate_peak = max(max_candidate_peak, metrics["peak_interest"])
             record = {
+                "schema_version": config.DATA_SCHEMA_VERSION,
                 "keyword": kw,
                 "industry": item.get("industry", "general"),
                 "seed": item.get("seed", ""),
@@ -986,6 +988,7 @@ def _build_output_payload(
         by_industry[str(rec.get("industry") or "general")] += 1
 
     return {
+        "schema_version": config.DATA_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "industry_filter": industry_filter,
         "partial": partial,
@@ -1176,6 +1179,7 @@ def run_trends_filter(
         ],
         industry=industry,
         partial=hit_rate_limit,
+        expected_schema_version=config.DATA_SCHEMA_VERSION,
     )
     payload = _build_output_payload(
         records=merged_surviving,
