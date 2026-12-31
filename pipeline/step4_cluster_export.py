@@ -1,4 +1,4 @@
-"""Stage 4: Rank opportunities with Pandas and generate 20-tool Gemini site blueprint."""
+"""Stage 4: Multi-industry Pandas ranking and 30-tool Gemini site blueprint generator."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import config
 from utils.cache import DiskCache, compute_md5
 from utils.llm import default_genai_client_factory, generate_structured_json
 
-BLUEPRINT_PROMPT_VERSION = "v1"
+BLUEPRINT_PROMPT_VERSION = "v2"
 
 
 class BlueprintToolPlan(BaseModel):
@@ -41,9 +41,10 @@ class NicheCluster(BaseModel):
 
 
 class SiteBlueprint(BaseModel):
-    """Structured blueprint grouping the top 20 micro-tools into cohesive niches."""
+    """Structured blueprint grouping top micro-tools into cohesive single-domain hubs."""
 
     executive_summary: str
+    top_recommended_hub: str = ""
     clusters: list[NicheCluster]
     recommended_build_order: list[str]
 
@@ -78,6 +79,7 @@ def rank_opportunities_dataframe(opportunities: list[dict[str, Any]]) -> pd.Data
     columns = [
         "rank",
         "keyword",
+        "industry",
         "composite_score",
         "verdict",
         "has_clear_tool_intent",
@@ -105,6 +107,7 @@ def rank_opportunities_dataframe(opportunities: list[dict[str, Any]]) -> pd.Data
         audit = item.get("audit", {})
         flat = {
             "keyword": item.get("keyword", ""),
+            "industry": str(item.get("industry") or "general"),
             "verdict": audit.get("verdict", "SKIP"),
             "has_clear_tool_intent": bool(audit.get("has_clear_tool_intent", True)),
             "weak_serp_score": int(audit.get("weak_serp_score", 1)),
@@ -142,17 +145,20 @@ def rank_opportunities_dataframe(opportunities: list[dict[str, Any]]) -> pd.Data
 
 
 def build_blueprint_prompt(top_tools: list[dict[str, Any]]) -> str:
-    """Build prompt asking Gemini to cluster the top 20 tools into cohesive niche hubs."""
+    """Build prompt asking Gemini to cluster top BUILD tools across industries and pick #1 hub."""
     tools_json = json.dumps(top_tools, indent=2, ensure_ascii=False)
     return (
         "You are a micro-SaaS & programmatic SEO portfolio architect.\n"
-        "Group ALL provided top-ranked micro-tool keywords into cohesive niche website hubs (3-6 hubs).\n"
+        "Compare the top-ranked BUILD micro-tools across their industries and group them into cohesive single-domain "
+        "niche website hubs (3-8 hubs).\n"
         "STRICT RULES:\n"
-        "1. Use ONLY the provided keywords and metrics; do NOT invent search volume or keyword difficulty numbers.\n"
-        "2. Every keyword in the input list must appear in exactly one cluster's `tools` list.\n"
+        "1. Use ONLY the provided keywords, industries, and metrics; do NOT invent search volume or keyword difficulty numbers.\n"
+        "2. Every keyword in the input list must appear in a cluster's `tools` list.\n"
         "3. Tailor `shared_architecture` and `monetization_strategy` to the cluster's dominant `execution_type` "
         "(Client-Side vs Oracle-Backend) and `estimated_rpm_tier`.\n"
-        "4. Highlight concrete differentiators grounded in `weakness_reasons` and `top_domains`.\n\n"
+        "4. Highlight concrete differentiators grounded in `weakness_reasons` and `top_domains`.\n"
+        "5. Set `top_recommended_hub` to the single #1 overall hub to build first (explaining why in `executive_summary` "
+        "based on weak SERP scores, High RPM, Client-Side low maintenance, and cross-tool internal linking potential).\n\n"
         f"Top Tools Data:\n{tools_json}\n"
     )
 
@@ -165,11 +171,12 @@ def generate_site_blueprint(
     client_factory: Callable[[str], Any] = default_genai_client_factory,
     model_name: str = config.GEMINI_MODEL,
 ) -> tuple[SiteBlueprint, bool]:
-    """Cluster top tools into cohesive niche site hubs via Gemini structured output."""
+    """Cluster top BUILD tools into cohesive niche site hubs via Gemini structured output."""
     if not top_tools:
         return (
             SiteBlueprint(
                 executive_summary="No audited BUILD tools were available to build a site blueprint.",
+                top_recommended_hub="",
                 clusters=[],
                 recommended_build_order=[],
             ),
@@ -196,6 +203,7 @@ def generate_site_blueprint(
         api_key=api_key,
         client=client,
         client_factory=client_factory,
+        fallback_models=config.GEMINI_FALLBACK_MODELS,
     )
 
     cache.set(
@@ -211,35 +219,49 @@ def render_blueprint_markdown(
     blueprint: SiteBlueprint,
     total_audited: int,
 ) -> str:
-    """Render ranked top tools + Gemini niche clusters into a clean Markdown blueprint."""
+    """Render ranked top BUILD tools + Gemini niche clusters into a clean Markdown blueprint."""
     lines: list[str] = [
         "# SEO Micro-Tool Portfolio & Site Blueprint",
         "",
         f"_Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} | "
         f"Audited candidates: {total_audited} | Blueprint tools: {len(top_df)}_",
         "",
-        "> **Metric Grounding Note:** All demand (`avg_interest`, `trend_slope`) and competition "
+        "> **Metric Grounding Note:** All demand (`normalized_interest`, `avg_interest`, `trend_slope`) and competition "
         "(`weak_serp_score`, top domains, Google widgets) signals come strictly from real HTTP responses "
-        "(Google Autocomplete, Google Trends 5-year US data, and Serper.dev top-5 SERPs). No search volume "
-        "or keyword difficulty metrics were fabricated.",
+        "(Google Autocomplete, Google Trends 5-year US data normalized against each industry's benchmark, and Serper.dev top-5 SERPs). "
+        "No search volume or keyword difficulty metrics were fabricated.",
         "",
         "## Executive Summary",
         "",
         blueprint.executive_summary,
         "",
-        "## Top Ranked Micro-Tools",
-        "",
-        "| Rank | Keyword | Score | Verdict | Weak SERP | Norm Interest | 5y Raw Avg | Trend | RPM | Execution |",
-        "|---:|---|---:|---|---:|---:|---:|---|---|---|",
     ]
 
+    if blueprint.top_recommended_hub:
+        lines.extend(
+            [
+                f"**#1 Recommended Hub to Build First:** {blueprint.top_recommended_hub}",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "## Top Ranked BUILD Micro-Tools",
+            "",
+            "| Rank | Keyword | Industry | Score | Verdict | Weak SERP | Norm Interest | 5y Raw Avg | Trend | RPM | Execution |",
+            "|---:|---|---|---:|---|---:|---:|---:|---|---|---|",
+        ]
+    )
+
     if top_df.empty:
-        lines.append("| — | _No BUILD-verdict tools available_ | — | — | — | — | — | — | — | — |")
+        lines.append("| — | _No BUILD-verdict tools available_ | — | — | — | — | — | — | — | — | — |")
     else:
         for _, row in top_df.iterrows():
             norm_val = row.get("normalized_interest", row["avg_interest"])
+            industry_val = row.get("industry", "general")
             lines.append(
-                f"| {int(row['rank'])} | `{row['keyword']}` | {row['composite_score']:.2f} | "
+                f"| {int(row['rank'])} | `{row['keyword']}` | {industry_val} | {row['composite_score']:.2f} | "
                 f"{row['verdict']} | {int(row['weak_serp_score'])}/10 | {norm_val:.1f} | "
                 f"{row['avg_interest']:.1f} | {row['trend_slope']} | {row['estimated_rpm_tier']} | {row['execution_type']} |"
             )
@@ -280,15 +302,19 @@ def render_blueprint_markdown(
     return "\n".join(lines)
 
 
-def _load_audited_opportunities(input_path: Path) -> list[dict[str, Any]]:
+def _load_audited_opportunities(
+    input_path: Path,
+    industry: str = "all",
+) -> list[dict[str, Any]]:
     if not input_path.exists():
         raise FileNotFoundError(
             f"Stage 3 output not found at {input_path}. Run step 3 first."
         )
     data = json.loads(input_path.read_text(encoding="utf-8"))
-    if isinstance(data, dict):
-        return list(data.get("opportunities", []))
-    return list(data)
+    opps = list(data.get("opportunities", [])) if isinstance(data, dict) else list(data)
+    if industry == "all":
+        return opps
+    return [o for o in opps if str(o.get("industry") or "general") == industry]
 
 
 def run_cluster_and_export(
@@ -296,17 +322,18 @@ def run_cluster_and_export(
     csv_output_path: Path | None = None,
     blueprint_output_path: Path | None = None,
     cache_dir: Path | None = None,
+    industry: str = "all",
     top_n: int = config.TOP_BLUEPRINT_COUNT,
     gemini_api_key: str | None = None,
     genai_client_factory: Callable[[str], Any] = default_genai_client_factory,
 ) -> dict[str, Any]:
-    """Run Stage 4 Pandas ranking, CSV export, and Gemini 20-tool blueprint generation."""
+    """Run Stage 4 Pandas ranking, CSV export, and Gemini multi-industry blueprint generation."""
     in_file = Path(input_path or config.AUDITED_OPPORTUNITIES_PATH)
     csv_file = Path(csv_output_path or config.WINNING_TOOLS_CSV_PATH)
     md_file = Path(blueprint_output_path or config.SITE_BLUEPRINT_MD_PATH)
     blueprint_cache = DiskCache(Path(cache_dir or config.CACHE_DIR), namespace="blueprint")
 
-    opportunities = _load_audited_opportunities(in_file)
+    opportunities = _load_audited_opportunities(in_file, industry=industry)
     ranked_df = rank_opportunities_dataframe(opportunities)
 
     csv_file.parent.mkdir(parents=True, exist_ok=True)
@@ -332,10 +359,11 @@ def run_cluster_and_export(
 
     return {
         "total_ranked": len(ranked_df),
+        "total_build": len(build_df),
         "top_blueprint_count": len(top_df),
         "cluster_count": len(blueprint.clusters),
+        "top_recommended_hub": blueprint.top_recommended_hub,
         "blueprint_cache_hit": blueprint_cached,
         "csv_path": str(csv_file),
         "blueprint_path": str(md_file),
     }
-

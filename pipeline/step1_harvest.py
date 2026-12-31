@@ -1,10 +1,11 @@
-"""Stage 1: Harvest micro-tool keyword candidates from Google Autocomplete."""
+"""Stage 1: Multi-industry keyword harvesting from Google Autocomplete with pre-SERP filtering."""
 
 from __future__ import annotations
 
 import json
 import time
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,37 +14,56 @@ import requests
 
 import config
 from utils.cache import DiskCache
+from utils.filters import matches_blocklist
 
 
 def build_seed_queries(
+    industry: str = "all",
     seeds: list[str] | None = None,
     modifiers: list[str] | None = None,
+    industry_configs: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
-    """Build seed + modifier query pairs for Google Autocomplete."""
-    seed_list = seeds if seeds is not None else config.SEED_NICHES
+    """Build industry-tagged seed + modifier query pairs for Google Autocomplete."""
     modifier_list = modifiers if modifiers is not None else config.INTENT_MODIFIERS
+    configs = industry_configs if industry_configs is not None else config.INDUSTRY_CONFIGS
+
+    if seeds is not None:
+        ind_label = industry if industry != "all" else "custom"
+        pairs = [(ind_label, seeds)]
+    else:
+        if industry == "all":
+            selected = list(configs.keys())
+        elif industry in configs:
+            selected = [industry]
+        else:
+            raise ValueError(
+                f"Unknown industry '{industry}'. Valid options: {', '.join(configs.keys())}"
+            )
+        pairs = [(ind, list(configs[ind]["seeds"])) for ind in selected]
 
     queries: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for seed in seed_list:
-        clean_seed = seed.strip()
-        if not clean_seed:
-            continue
-        for modifier in modifier_list:
-            clean_mod = modifier.strip()
-            if not clean_mod:
+    seen: set[tuple[str, str]] = set()
+    for ind_key, seed_list in pairs:
+        for seed in seed_list:
+            clean_seed = seed.strip().lower()
+            if not clean_seed:
                 continue
-            query = f"{clean_seed} {clean_mod}".lower()
-            if query in seen:
-                continue
-            seen.add(query)
-            queries.append(
-                {
-                    "query": query,
-                    "seed": clean_seed.lower(),
-                    "modifier": clean_mod.lower(),
-                }
-            )
+            for modifier in modifier_list:
+                clean_mod = modifier.strip().lower()
+                if not clean_mod:
+                    continue
+                query = f"{clean_seed} {clean_mod}"
+                if (ind_key, query) in seen:
+                    continue
+                seen.add((ind_key, query))
+                queries.append(
+                    {
+                        "query": query,
+                        "industry": ind_key,
+                        "seed": clean_seed,
+                        "modifier": clean_mod,
+                    }
+                )
     return queries
 
 
@@ -70,10 +90,7 @@ def fetch_autocomplete_suggestions(
     session: requests.Session | None = None,
     delay_sec: float = config.AUTOCOMPLETE_DELAY_SEC,
 ) -> tuple[list[str], bool]:
-    """Fetch Google Autocomplete suggestions for `query`, using MD5 disk cache.
-
-    Returns a tuple of `(suggestions, from_cache)`.
-    """
+    """Fetch Google Autocomplete suggestions for `query`, using MD5 disk cache."""
     cached = cache.get(query)
     if cached is not None:
         if isinstance(cached, str):
@@ -108,26 +125,99 @@ def fetch_autocomplete_suggestions(
     return suggestions, False
 
 
+def _record_suggestions(
+    *,
+    suggestions: list[str],
+    item: dict[str, str],
+    dedup: dict[str, dict[str, Any]],
+    blocked_seen: set[str],
+    seed_top_hits: dict[tuple[str, str], list[str]],
+    hop: int,
+) -> None:
+    """Filter suggestions with pre-SERP blocklist and merge into `dedup`."""
+    query = item["query"]
+    industry = item["industry"]
+    seed = item["seed"]
+    modifier = item["modifier"]
+
+    for suggestion in suggestions:
+        if matches_blocklist(suggestion):
+            blocked_seen.add(suggestion)
+            continue
+
+        if suggestion not in dedup:
+            dedup[suggestion] = {
+                "keyword": suggestion,
+                "industry": industry,
+                "seed": seed,
+                "modifier": modifier,
+                "hop": hop,
+                "source_queries": [query],
+            }
+            if hop == 1:
+                seed_top_hits[(industry, seed)].append(suggestion)
+        elif query not in dedup[suggestion]["source_queries"]:
+            dedup[suggestion]["source_queries"].append(query)
+
+
+def build_deep_queries(
+    seed_top_hits: dict[tuple[str, str], list[str]],
+    executed_queries: set[tuple[str, str]],
+    top_limit: int = config.DEEP_TOP_SEEDS_LIMIT,
+    platform_modifiers: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Generate 2nd-hop platform-modifier queries from the top harvested keywords per seed."""
+    mods = platform_modifiers if platform_modifiers is not None else config.DEEP_PLATFORM_MODIFIERS
+    deep_queries: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set(executed_queries)
+
+    for (industry, seed), candidates in seed_top_hits.items():
+        for base_kw in candidates[:top_limit]:
+            for mod in mods:
+                clean_mod = mod.strip().lower()
+                if not clean_mod or clean_mod in base_kw:
+                    continue
+                query = f"{base_kw} {clean_mod}"
+                if (industry, query) in seen:
+                    continue
+                seen.add((industry, query))
+                deep_queries.append(
+                    {
+                        "query": query,
+                        "industry": industry,
+                        "seed": seed,
+                        "modifier": clean_mod,
+                    }
+                )
+    return deep_queries
+
+
 def run_harvest(
     output_path: Path | None = None,
     cache_dir: Path | None = None,
+    industry: str = "all",
+    deep: bool = False,
     seeds: list[str] | None = None,
     modifiers: list[str] | None = None,
     session: requests.Session | None = None,
     delay_sec: float = config.AUTOCOMPLETE_DELAY_SEC,
 ) -> dict[str, Any]:
-    """Run Stage 1 harvesting and write deduplicated candidates to JSON."""
+    """Run Stage 1 multi-industry harvesting, junk filtering, and optional 2nd-hop deep pass."""
     out_file = Path(output_path or config.RAW_KEYWORDS_PATH)
     cache = DiskCache(Path(cache_dir or config.CACHE_DIR), namespace="autocomplete")
-    seed_queries = build_seed_queries(seeds=seeds, modifiers=modifiers)
+    seed_queries = build_seed_queries(industry=industry, seeds=seeds, modifiers=modifiers)
 
     http = session or requests.Session()
     dedup: dict[str, dict[str, Any]] = {}
+    blocked_seen: set[str] = set()
+    seed_top_hits: dict[tuple[str, str], list[str]] = defaultdict(list)
+    executed_queries: set[tuple[str, str]] = set()
     cache_hits = 0
     network_calls = 0
 
     for item in seed_queries:
         query = item["query"]
+        executed_queries.add((item["industry"], query))
         suggestions, from_cache = fetch_autocomplete_suggestions(
             query=query,
             cache=cache,
@@ -139,28 +229,61 @@ def run_harvest(
         else:
             network_calls += 1
 
-        for suggestion in suggestions:
-            if suggestion not in dedup:
-                dedup[suggestion] = {
-                    "keyword": suggestion,
-                    "seed": item["seed"],
-                    "modifier": item["modifier"],
-                    "source_queries": [query],
-                }
-            elif query not in dedup[suggestion]["source_queries"]:
-                dedup[suggestion]["source_queries"].append(query)
+        _record_suggestions(
+            suggestions=suggestions,
+            item=item,
+            dedup=dedup,
+            blocked_seen=blocked_seen,
+            seed_top_hits=seed_top_hits,
+            hop=1,
+        )
 
-    keywords = sorted(dedup.values(), key=lambda row: row["keyword"])
+    deep_queries_executed = 0
+    if deep:
+        deep_queries = build_deep_queries(
+            seed_top_hits=seed_top_hits,
+            executed_queries=executed_queries,
+        )
+        deep_queries_executed = len(deep_queries)
+        for item in deep_queries:
+            suggestions, from_cache = fetch_autocomplete_suggestions(
+                query=item["query"],
+                cache=cache,
+                session=http,
+                delay_sec=delay_sec,
+            )
+            if from_cache:
+                cache_hits += 1
+            else:
+                network_calls += 1
+            _record_suggestions(
+                suggestions=suggestions,
+                item=item,
+                dedup=dedup,
+                blocked_seen=blocked_seen,
+                seed_top_hits=seed_top_hits,
+                hop=2,
+            )
+
+    keywords = sorted(dedup.values(), key=lambda row: (row["industry"], row["keyword"]))
+    by_industry: dict[str, int] = defaultdict(int)
+    for row in keywords:
+        by_industry[row["industry"]] += 1
+
     payload: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "industry_filter": industry,
+        "deep_mode": deep,
         "total_seed_queries": len(seed_queries),
+        "deep_queries_executed": deep_queries_executed,
         "cache_hits": cache_hits,
         "network_calls": network_calls,
+        "junk_filtered_count": len(blocked_seen),
         "total_unique_keywords": len(keywords),
+        "industries_summary": dict(sorted(by_industry.items())),
         "keywords": keywords,
     }
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return payload
-

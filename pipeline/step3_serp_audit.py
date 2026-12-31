@@ -1,9 +1,10 @@
-"""Stage 3: Serper.dev top-5 SERP fetcher and Gemini structured SERP auditor."""
+"""Stage 3: Per-industry Serper.dev top-5 SERP fetcher, relatedSearches miner, and Gemini audit."""
 
 from __future__ import annotations
 
 import json
 import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field
 
 import config
 from utils.cache import DiskCache, compute_md5
+from utils.filters import matches_blocklist
 from utils.llm import default_genai_client_factory, generate_structured_json
 
 SERP_AUDIT_PROMPT_VERSION = "v2"
@@ -70,6 +72,35 @@ def extract_serp_summary(serper_payload: dict[str, Any]) -> dict[str, Any]:
             if knowledge_graph.get(k) is not None
         }
     return summary
+
+
+def extract_serp_extras(serper_payload: dict[str, Any]) -> dict[str, list[str]]:
+    """Extract zero-cost `relatedSearches` queries and `peopleAlsoAsk` questions."""
+    related_raw = serper_payload.get("relatedSearches", []) or []
+    paa_raw = serper_payload.get("peopleAlsoAsk", []) or []
+
+    related_searches: list[str] = []
+    seen_rel: set[str] = set()
+    for entry in related_raw:
+        if isinstance(entry, dict):
+            query = str(entry.get("query") or "").strip().lower()
+            if query and query not in seen_rel:
+                seen_rel.add(query)
+                related_searches.append(query)
+
+    people_also_ask: list[str] = []
+    seen_paa: set[str] = set()
+    for entry in paa_raw:
+        if isinstance(entry, dict):
+            question = str(entry.get("question") or "").strip()
+            if question and question not in seen_paa:
+                seen_paa.add(question)
+                people_also_ask.append(question)
+
+    return {
+        "related_searches": related_searches,
+        "people_also_ask": people_also_ask,
+    }
 
 
 def fetch_serper_serp(
@@ -149,19 +180,30 @@ def audit_serp_with_gemini(
     client: Any | None = None,
     client_factory: Callable[[str], Any] = default_genai_client_factory,
     model_name: str = config.GEMINI_MODEL,
+    fallback_models: list[str] | None = None,
+    exhausted_models: set[str] | None = None,
 ) -> tuple[SerpAuditResult, bool, Any | None]:
     """Audit extracted SERP data via Gemini structured output, using separate MD5 cache."""
     serp_md5 = compute_md5(serp_summary)
+    fallbacks = list(fallback_models if fallback_models is not None else config.GEMINI_FALLBACK_MODELS)
+    for m in dict.fromkeys([model_name, *fallbacks]):
+        cached = cache.get(
+            {
+                "keyword": keyword,
+                "model": m,
+                "prompt_version": SERP_AUDIT_PROMPT_VERSION,
+                "serp_md5": serp_md5,
+            }
+        )
+        if isinstance(cached, dict):
+            return SerpAuditResult.model_validate(cached), True, client
+
     cache_key = {
         "keyword": keyword,
         "model": model_name,
         "prompt_version": SERP_AUDIT_PROMPT_VERSION,
         "serp_md5": serp_md5,
     }
-    cached = cache.get(cache_key)
-    if isinstance(cached, dict):
-        return SerpAuditResult.model_validate(cached), True, client
-
     prompt = build_serp_audit_prompt(keyword, serp_summary)
     api_key = gemini_api_key if gemini_api_key is not None else config.get_gemini_api_key()
     audit, active_client = generate_structured_json(
@@ -172,13 +214,15 @@ def audit_serp_with_gemini(
         api_key=api_key,
         client=client,
         client_factory=client_factory,
+        fallback_models=fallbacks,
+        exhausted_models=exhausted_models,
     )
 
-    # Preserve exact input keyword string and enforce SKIP when tool intent is unclear or widget blocks clicks.
     updates: dict[str, Any] = {"keyword": keyword}
     if not audit.has_clear_tool_intent or audit.google_widget_blocks_clicks:
         updates["verdict"] = "SKIP"
     audit = audit.model_copy(update=updates)
+
     cache.set(
         cache_key,
         audit.model_dump(),
@@ -187,38 +231,115 @@ def audit_serp_with_gemini(
     return audit, False, active_client
 
 
-def _load_trend_candidates(input_path: Path, max_candidates: int) -> list[dict[str, Any]]:
-    """Load surviving candidates from Stage 2 and cap to `max_candidates`."""
+def select_candidates_per_industry(
+    candidates: list[dict[str, Any]],
+    *,
+    industry: str = "all",
+    max_per_industry: int = config.MAX_SERP_CANDIDATES_PER_INDUSTRY,
+    max_candidates: int | None = None,
+) -> list[dict[str, Any]]:
+    """Select surviving candidates fairly up to `max_per_industry` per industry."""
+    filtered = [
+        item
+        for item in candidates
+        if industry == "all" or str(item.get("industry") or "general") == industry
+    ]
+    if max_candidates is not None:
+        return filtered[:max_candidates] if max_candidates > 0 else filtered
+
+    counts: dict[str, int] = defaultdict(int)
+    selected: list[dict[str, Any]] = []
+    for item in filtered:
+        ind = str(item.get("industry") or "general")
+        if max_per_industry <= 0 or counts[ind] < max_per_industry:
+            counts[ind] += 1
+            selected.append(item)
+    return selected
+
+
+def _load_trend_candidates(
+    input_path: Path,
+    *,
+    industry: str = "all",
+    max_per_industry: int = config.MAX_SERP_CANDIDATES_PER_INDUSTRY,
+    max_candidates: int | None = None,
+) -> list[dict[str, Any]]:
+    """Load surviving candidates from Stage 2 and enforce per-industry credit cap."""
     if not input_path.exists():
         raise FileNotFoundError(
             f"Stage 2 output not found at {input_path}. Run step 2 first."
         )
     data = json.loads(input_path.read_text(encoding="utf-8"))
     candidates = data.get("candidates", []) if isinstance(data, dict) else data
-    if max_candidates > 0:
-        return list(candidates[:max_candidates])
-    return list(candidates)
+    return select_candidates_per_industry(
+        list(candidates),
+        industry=industry,
+        max_per_industry=max_per_industry,
+        max_candidates=max_candidates,
+    )
+
+
+def collect_wave2_related_keywords(
+    opportunities: list[dict[str, Any]],
+    *,
+    already_seen_keywords: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract blocklist-filtered `relatedSearches` from `BUILD` verdicts for Wave 2."""
+    seen: set[str] = {kw.strip().lower() for kw in (already_seen_keywords or set())}
+    for opp in opportunities:
+        if opp.get("keyword"):
+            seen.add(str(opp["keyword"]).strip().lower())
+
+    wave2: list[dict[str, Any]] = []
+    for opp in opportunities:
+        if opp.get("audit", {}).get("verdict") != "BUILD":
+            continue
+        industry = str(opp.get("industry") or "general")
+        parent_kw = str(opp.get("keyword") or "")
+        for rel_kw in opp.get("related_searches", []):
+            clean = str(rel_kw).strip().lower()
+            if not clean or clean in seen or matches_blocklist(clean):
+                continue
+            seen.add(clean)
+            wave2.append(
+                {
+                    "keyword": clean,
+                    "industry": industry,
+                    "parent_keyword": parent_kw,
+                    "source": "serper_related",
+                }
+            )
+    return wave2
 
 
 def run_serp_audit(
     input_path: Path | None = None,
     output_path: Path | None = None,
+    wave2_output_path: Path | None = None,
     cache_dir: Path | None = None,
-    max_candidates: int = config.MAX_SERP_CANDIDATES,
+    industry: str = "all",
+    max_per_industry: int = config.MAX_SERP_CANDIDATES_PER_INDUSTRY,
+    max_candidates: int | None = None,
     serper_api_key: str | None = None,
     gemini_api_key: str | None = None,
     session: requests.Session | None = None,
     genai_client_factory: Callable[[str], Any] = default_genai_client_factory,
     gemini_delay_sec: float = config.GEMINI_DELAY_SEC,
 ) -> dict[str, Any]:
-    """Run Stage 3 Serper fetch + Gemini SERP audit for top surviving candidates."""
+    """Run Stage 3 Serper fetch, relatedSearches extraction, and Gemini SERP audit."""
     in_file = Path(input_path or config.TREND_FILTERED_PATH)
     out_file = Path(output_path or config.AUDITED_OPPORTUNITIES_PATH)
+    wave2_file = Path(wave2_output_path or config.WAVE2_RELATED_KEYWORDS_PATH)
     base_cache_dir = Path(cache_dir or config.CACHE_DIR)
     serper_cache = DiskCache(base_cache_dir, namespace="serper")
     gemini_cache = DiskCache(base_cache_dir, namespace="gemini")
 
-    candidates = _load_trend_candidates(in_file, max_candidates=max_candidates)
+    candidates = _load_trend_candidates(
+        in_file,
+        industry=industry,
+        max_per_industry=max_per_industry,
+        max_candidates=max_candidates,
+    )
     http = session or requests.Session()
     gemini_client: Any | None = None
 
@@ -226,9 +347,10 @@ def run_serp_audit(
     serper_calls = 0
     gemini_cache_hits = 0
     gemini_calls = 0
+    exhausted_models: set[str] = set()
     opportunities: list[dict[str, Any]] = []
 
-    for candidate in candidates:
+    for idx, candidate in enumerate(candidates, start=1):
         keyword = candidate["keyword"]
         raw_serp, serper_cached = fetch_serper_serp(
             keyword=keyword,
@@ -242,6 +364,7 @@ def run_serp_audit(
             serper_calls += 1
 
         serp_summary = extract_serp_summary(raw_serp)
+        serp_extras = extract_serp_extras(raw_serp)
         audit, gemini_cached, gemini_client = audit_serp_with_gemini(
             keyword=keyword,
             serp_summary=serp_summary,
@@ -249,38 +372,62 @@ def run_serp_audit(
             gemini_api_key=gemini_api_key,
             client=gemini_client,
             client_factory=genai_client_factory,
+            exhausted_models=exhausted_models,
         )
         if gemini_cached:
             gemini_cache_hits += 1
         else:
             gemini_calls += 1
+            if idx % 10 == 0 or idx == len(candidates):
+                print(
+                    f"  [Step 3 progress] {idx}/{len(candidates)} audited "
+                    f"(serper_calls={serper_calls}, gemini_calls={gemini_calls})",
+                    flush=True,
+                )
             if gemini_delay_sec > 0:
                 time.sleep(gemini_delay_sec)
 
         opportunities.append(
             {
                 **candidate,
+                "industry": str(candidate.get("industry") or "general"),
                 "has_answer_box": serp_summary["has_answer_box"],
                 "has_knowledge_graph": serp_summary["has_knowledge_graph"],
                 "top_domains": [r["domain"] for r in serp_summary["organic_results"] if r.get("domain")],
                 "organic_results": serp_summary["organic_results"],
+                "related_searches": serp_extras["related_searches"],
+                "people_also_ask": serp_extras["people_also_ask"],
                 "audit": audit.model_dump(),
             }
         )
 
+    wave2_keywords = collect_wave2_related_keywords(opportunities)
+    wave2_payload = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "industry_filter": industry,
+        "total_keywords": len(wave2_keywords),
+        "keywords": wave2_keywords,
+    }
+    wave2_file.parent.mkdir(parents=True, exist_ok=True)
+    wave2_file.write_text(
+        json.dumps(wave2_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
     payload: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "max_candidates_cap": max_candidates,
+        "industry_filter": industry,
+        "max_per_industry_cap": max_per_industry,
         "audited_count": len(opportunities),
         "build_count": sum(1 for item in opportunities if item["audit"]["verdict"] == "BUILD"),
         "serper_cache_hits": serper_cache_hits,
         "serper_calls": serper_calls,
         "gemini_cache_hits": gemini_cache_hits,
         "gemini_calls": gemini_calls,
+        "wave2_related_count": len(wave2_keywords),
+        "wave2_related_path": str(wave2_file),
         "opportunities": opportunities,
     }
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return payload
-

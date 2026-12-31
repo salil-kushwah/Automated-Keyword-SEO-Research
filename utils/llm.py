@@ -1,9 +1,9 @@
-"""Shared Google GenAI structured output helper with rate-limit backoff."""
+"""Shared Google GenAI structured output helper with rate-limit backoff and model fallback."""
 
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Sequence, TypeVar
 
 from google import genai
 from google.genai import types
@@ -13,17 +13,31 @@ T = TypeVar("T", bound=BaseModel)
 
 
 def default_genai_client_factory(api_key: str) -> genai.Client:
-    """Create official Google GenAI SDK client."""
-    return genai.Client(api_key=api_key)
+    """Create official Google GenAI SDK client with a 30s request timeout."""
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=30_000))
+
+
+def _is_daily_quota_error(exc: Exception) -> bool:
+    """Return True when Gemini daily per-model quota (RPD) is exhausted."""
+    msg = str(exc)
+    return "GenerateRequestsPerDay" in msg or "per day limit exceeded" in msg.lower()
 
 
 def _is_retryable_gemini_error(exc: Exception) -> bool:
-    """Return True on rate-limit (429 / RESOURCE_EXHAUSTED) or transient 503 errors."""
+    """Return True on rate-limit (429 / RESOURCE_EXHAUSTED), timeout, or 503 errors."""
+    if isinstance(exc, TimeoutError):
+        return True
     code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
     if code in (429, 503):
         return True
     msg = str(exc).upper()
-    return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "503" in msg
+    return (
+        "429" in msg
+        or "RESOURCE_EXHAUSTED" in msg
+        or "503" in msg
+        or "TIMEOUT" in msg
+        or "TIMED OUT" in msg
+    )
 
 
 def generate_structured_json(
@@ -34,11 +48,13 @@ def generate_structured_json(
     temperature: float,
     api_key: str | None,
     client: Any | None = None,
-        client_factory: Callable[[str], Any] = default_genai_client_factory,
+    client_factory: Callable[[str], Any] = default_genai_client_factory,
+    fallback_models: Sequence[str] | None = None,
+    exhausted_models: set[str] | None = None,
     max_retries: int = 3,
     backoff_base_sec: float = 5.0,
 ) -> tuple[T, Any]:
-    """Call Gemini with Pydantic structured output and exponential backoff on 429s."""
+    """Call Gemini with Pydantic structured output, exponential backoff, and RPD model fallback."""
     active_client = client
     if active_client is None:
         cleaned_key = (api_key or "").strip()
@@ -48,27 +64,45 @@ def generate_structured_json(
             )
         active_client = client_factory(cleaned_key)
 
-    for attempt in range(max_retries + 1):
-        try:
-            response = active_client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=temperature,
-                    response_mime_type="application/json",
-                    response_schema=schema,
-                ),
-            )
-            parsed = getattr(response, "parsed", None)
-            if isinstance(parsed, schema):
-                return parsed, active_client
-            if isinstance(parsed, dict):
-                return schema.model_validate(parsed), active_client
-            return schema.model_validate_json(response.text), active_client
-        except Exception as exc:  # noqa: BLE001 - retry transient Gemini quota/rate limits
-            if not _is_retryable_gemini_error(exc) or attempt >= max_retries:
-                raise
-            time.sleep(backoff_base_sec * (2**attempt))
+    skipped = exhausted_models if exhausted_models is not None else set()
+    all_candidates = list(dict.fromkeys([model_name, *(fallback_models or [])]))
+    models_to_try = [m for m in all_candidates if m not in skipped] or all_candidates
+    last_exc: Exception | None = None
 
+    for idx, candidate_model in enumerate(models_to_try):
+        has_next_model = idx < len(models_to_try) - 1
+        for attempt in range(max_retries + 1):
+            try:
+                response = active_client.models.generate_content(
+                    model=candidate_model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=temperature,
+                        response_mime_type="application/json",
+                        response_schema=schema,
+                    ),
+                )
+                parsed = getattr(response, "parsed", None)
+                if isinstance(parsed, schema):
+                    return parsed, active_client
+                if isinstance(parsed, dict):
+                    return schema.model_validate(parsed), active_client
+                return schema.model_validate_json(response.text), active_client
+            except Exception as exc:  # noqa: BLE001 - retry transient Gemini quota/rate limits
+                last_exc = exc
+                if _is_daily_quota_error(exc):
+                    if exhausted_models is not None:
+                        exhausted_models.add(candidate_model)
+                    if has_next_model:
+                        break
+                if not _is_retryable_gemini_error(exc):
+                    raise
+                if attempt >= max_retries:
+                    if has_next_model:
+                        break
+                    raise
+                time.sleep(backoff_base_sec * (2**attempt))
+
+    if last_exc is not None:
+        raise last_exc
     raise RuntimeError("Unreachable Gemini retry state")
-

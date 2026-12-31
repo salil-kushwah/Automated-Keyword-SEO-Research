@@ -26,6 +26,13 @@ from pipeline.step3_serp_audit import (
     extract_serp_summary,
     run_serp_audit,
 )
+from pipeline.step3b_sitemap_miner import (
+    collect_sitemap_candidate_domains,
+    parse_robots_sitemaps,
+    parse_sitemap_xml,
+    run_sitemap_miner,
+    slug_url_to_keyword,
+)
 from pipeline.step4_cluster_export import (
     BlueprintToolPlan,
     NicheCluster,
@@ -35,7 +42,28 @@ from pipeline.step4_cluster_export import (
     run_cluster_and_export,
 )
 from utils.cache import DiskCache
+from utils.filters import is_skipped_domain, matches_blocklist
 from utils.llm import generate_structured_json
+
+
+@pytest.fixture(autouse=True)
+def _isolate_runtime_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure tests never read or mutate production data/ or output/ directories."""
+    data_dir = tmp_path / "_isolated_data"
+    out_dir = tmp_path / "_isolated_output"
+    monkeypatch.setattr(config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(config, "CACHE_DIR", data_dir / "cache")
+    monkeypatch.setattr(config, "OUTPUT_DIR", out_dir)
+    monkeypatch.setattr(config, "RAW_KEYWORDS_PATH", data_dir / "1_raw_keywords.json")
+    monkeypatch.setattr(config, "TREND_FILTERED_PATH", data_dir / "2_trend_filtered.json")
+    monkeypatch.setattr(config, "AUDITED_OPPORTUNITIES_PATH", data_dir / "3_audited_opportunities.json")
+    monkeypatch.setattr(config, "WAVE2_RELATED_KEYWORDS_PATH", data_dir / "3b_wave2_related_keywords.json")
+    monkeypatch.setattr(config, "SITEMAP_KEYWORDS_PATH", data_dir / "3c_sitemap_keywords.json")
+    monkeypatch.setattr(config, "WAVE2_MERGED_KEYWORDS_PATH", data_dir / "3d_wave2_merged_keywords.json")
+    monkeypatch.setattr(config, "WAVE2_TREND_FILTERED_PATH", data_dir / "2_wave2_trend_filtered.json")
+    monkeypatch.setattr(config, "WAVE2_AUDITED_OPPORTUNITIES_PATH", data_dir / "3_wave2_audited_opportunities.json")
+    monkeypatch.setattr(config, "WINNING_TOOLS_CSV_PATH", out_dir / "winning_tools.csv")
+    monkeypatch.setattr(config, "SITE_BLUEPRINT_MD_PATH", out_dir / "site_blueprint.md")
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +267,7 @@ def test_step2_trends_filters_dead_and_resumes_after_429(tmp_path: Path) -> None
     assert partial_res["surviving_count"] == 3  # dead zero tool filtered out
     # Verify benchmark was passed to build_payload and normalized_interest stored
     first_kw_list = mock_client.build_payload.call_args_list[0].kwargs["kw_list"]
-    assert config.TRENDS_BENCHMARK_KEYWORD in first_kw_list
+    assert config.DEFAULT_TRENDS_BENCHMARK in first_kw_list
     assert len(first_kw_list) == 5
     # Verify exponential backoff sleeps (2.0 before call + 4.0 + 8.0 backoff)
     sleep_args = [call.args[0] for call in mock_sleep.call_args_list]
@@ -405,6 +433,7 @@ def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> No
         res1 = run_serp_audit(
             input_path=trend_path,
             output_path=out_path,
+            wave2_output_path=tmp_path / "3b_wave2.json",
             cache_dir=cache_dir,
             max_candidates=2,
             serper_api_key="test-serper-key",
@@ -426,6 +455,7 @@ def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> No
         res_cached = run_serp_audit(
             input_path=trend_path,
             output_path=out_path,
+            wave2_output_path=tmp_path / "3b_wave2.json",
             cache_dir=cache_dir,
             max_candidates=2,
             serper_api_key="test-serper-key",
@@ -447,6 +477,7 @@ def test_step3_serp_audit_respects_cap_and_separate_caches(tmp_path: Path) -> No
         res2 = run_serp_audit(
             input_path=trend_path,
             output_path=out_path,
+            wave2_output_path=tmp_path / "3b_wave2.json",
             cache_dir=cache_dir,
             max_candidates=2,
             serper_api_key="test-serper-key",
@@ -496,6 +527,41 @@ def test_step3_prompt_v2_and_tool_intent_guardrail(tmp_path: Path) -> None:
     assert from_cache is False
     assert result.has_clear_tool_intent is False
     assert result.verdict == "SKIP"
+
+
+def test_llm_daily_quota_fallback_model() -> None:
+    expected = SerpAuditResult(
+        keyword="jwt decoder",
+        has_clear_tool_intent=True,
+        google_widget_blocks_clicks=False,
+        weak_serp_score=8,
+        weakness_reasons=["Forum thread"],
+        estimated_rpm_tier="High",
+        execution_type="Client-Side",
+        verdict="BUILD",
+    )
+    mock_client = MagicMock()
+    rpd_err = RuntimeError("429 RESOURCE_EXHAUSTED GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+    mock_client.models.generate_content.side_effect = [
+        rpd_err,
+        SimpleNamespace(parsed=expected, text=expected.model_dump_json()),
+    ]
+
+    with patch("utils.llm.time.sleep") as mock_sleep:
+        result, _ = generate_structured_json(
+            prompt="test",
+            schema=SerpAuditResult,
+            model_name="gemini-3.5-flash-lite",
+            fallback_models=["gemini-3.1-flash-lite"],
+            temperature=0.1,
+            api_key="test-key",
+            client=mock_client,
+        )
+
+    assert result.keyword == "jwt decoder"
+    assert mock_client.models.generate_content.call_args_list[0].kwargs["model"] == "gemini-3.5-flash-lite"
+    assert mock_client.models.generate_content.call_args_list[1].kwargs["model"] == "gemini-3.1-flash-lite"
+    mock_sleep.assert_not_called()
 
 
 def test_llm_retry_on_429_exponential_backoff() -> None:
@@ -697,9 +763,10 @@ def test_step4_empty_build_df_and_rebalanced_weights(tmp_path: Path) -> None:
     assert config.SCORE_WEIGHT_WEAK_SERP == 0.75
     assert config.SCORE_WEIGHT_DEMAND == 0.10
     assert config.GEMINI_DELAY_SEC == 4.0
-    assert len(config.SEED_NICHES) == 16
-    assert "heic" in config.SEED_NICHES
-    assert "yaml to json" in config.SEED_NICHES
+    assert config.MAX_SERP_CANDIDATES_PER_INDUSTRY == 25
+    assert config.TOP_BLUEPRINT_COUNT == 30
+    assert len(config.INDUSTRY_CONFIGS) == 9
+    assert config.INDUSTRY_CONFIGS["fintech_freelance"]["benchmark"] == "stripe fee calculator"
 
     score = compute_composite_score(
         {
@@ -795,10 +862,359 @@ def test_cli_dry_run_makes_zero_external_calls(tmp_path: Path, monkeypatch: pyte
 
 
 def test_cli_step_routing(monkeypatch: pytest.MonkeyPatch) -> None:
-    mock_step1 = MagicMock(return_value={"total_unique_keywords": 10, "cache_hits": 0, "network_calls": 2})
+    mock_step1 = MagicMock(return_value={"total_unique_keywords": 10, "junk_filtered_count": 2, "cache_hits": 0, "network_calls": 2})
     monkeypatch.setattr(cli, "run_harvest", mock_step1)
 
-    exit_code = cli.main(["--step", "1"])
+    exit_code = cli.main(["--step", "1", "--industry", "dev_ai", "--deep"])
     assert exit_code == 0
-    mock_step1.assert_called_once()
+    mock_step1.assert_called_once_with(industry="dev_ai", deep=True)
+
+
+# ---------------------------------------------------------------------------
+# Multi-industry, blocklist, relatedSearches, sitemap miner & wave2 tests
+# ---------------------------------------------------------------------------
+
+
+def test_pre_serp_blocklist_filtering(tmp_path: Path) -> None:
+    assert matches_blocklist("stripe fee login") is True
+    assert matches_blocklist("pdf not uploading to drive") is True
+    assert matches_blocklist("dmarc review 2026") is True
+    assert matches_blocklist("prefix calculator") is False  # word boundary avoids matching 'fix'
+    assert matches_blocklist("jwt token generator") is False
+
+    xml_payload = (
+        '<toplevel>'
+        '<CompleteSuggestion><suggestion data="jwt generator"/></CompleteSuggestion>'
+        '<CompleteSuggestion><suggestion data="jwt login error"/></CompleteSuggestion>'
+        '<CompleteSuggestion><suggestion data="jwt tutorial course"/></CompleteSuggestion>'
+        '<CompleteSuggestion><suggestion data="jwt decoder online"/></CompleteSuggestion>'
+        '</toplevel>'
+    )
+    mock_session = MagicMock()
+    mock_session.get.return_value = MagicMock(text=xml_payload)
+
+    res = run_harvest(
+        output_path=tmp_path / "1_raw.json",
+        cache_dir=tmp_path / "cache",
+        industry="dev_ai",
+        seeds=["jwt"],
+        modifiers=["generator"],
+        session=mock_session,
+        delay_sec=0.0,
+    )
+    assert res["junk_filtered_count"] == 2
+    assert res["total_unique_keywords"] == 2
+    assert {k["keyword"] for k in res["keywords"]} == {"jwt generator", "jwt decoder online"}
+    assert all(k["industry"] == "dev_ai" for k in res["keywords"])
+
+
+def test_step1_deep_platform_expansion(tmp_path: Path) -> None:
+    xml_hop1 = (
+        '<toplevel>'
+        '<CompleteSuggestion><suggestion data="jwt generator"/></CompleteSuggestion>'
+        '<CompleteSuggestion><suggestion data="jwt validator"/></CompleteSuggestion>'
+        '<CompleteSuggestion><suggestion data="jwt decoder"/></CompleteSuggestion>'
+        '<CompleteSuggestion><suggestion data="jwt inspector"/></CompleteSuggestion>'
+        '</toplevel>'
+    )
+    xml_hop2 = '<toplevel><CompleteSuggestion><suggestion data="jwt generator for shopify"/></CompleteSuggestion></toplevel>'
+    mock_session = MagicMock()
+    # 1 initial query + 3 top keywords * 7 DEEP_PLATFORM_MODIFIERS = 21 hop2 queries
+    mock_session.get.side_effect = [MagicMock(text=xml_hop1)] + [MagicMock(text=xml_hop2)] * 21
+
+    res = run_harvest(
+        output_path=tmp_path / "1_raw.json",
+        cache_dir=tmp_path / "cache",
+        industry="dev_ai",
+        deep=True,
+        seeds=["jwt"],
+        modifiers=["generator"],
+        session=mock_session,
+        delay_sec=0.0,
+    )
+    assert res["deep_mode"] is True
+    assert res["deep_queries_executed"] == 21
+    assert any(k["keyword"] == "jwt generator for shopify" and k["hop"] == 2 for k in res["keywords"])
+
+
+def test_step2_per_industry_benchmark_normalization(tmp_path: Path) -> None:
+    raw_path = tmp_path / "1_raw.json"
+    out_path = tmp_path / "2_trends.json"
+    cache_dir = tmp_path / "cache"
+
+    raw_path.write_text(
+        json.dumps(
+            {
+                "keywords": [
+                    {"keyword": "jwt generator", "industry": "dev_ai", "seed": "jwt", "modifier": "generator"},
+                    {"keyword": "paypal fee check", "industry": "fintech_freelance", "seed": "paypal fee", "modifier": "checker"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dates = pd.date_range("2022-01-01", periods=4, freq="YS")
+    df_dev = pd.DataFrame(
+        {
+            "jwt generator": [20, 20, 20, 20],
+            "regex tester": [40, 40, 40, 40],  # dev_ai benchmark
+            "isPartial": [False] * 4,
+        },
+        index=dates,
+    )
+    df_fin = pd.DataFrame(
+        {
+            "paypal fee check": [15, 15, 15, 15],
+            "stripe fee calculator": [30, 30, 30, 30],  # fintech_freelance benchmark
+            "isPartial": [False] * 4,
+        },
+        index=dates,
+    )
+
+    mock_client = MagicMock()
+    mock_client.interest_over_time.side_effect = [df_dev, df_fin]
+
+    with patch("pipeline.step2_trends.time.sleep"):
+        res = run_trends_filter(
+            input_path=raw_path,
+            output_path=out_path,
+            cache_dir=cache_dir,
+            min_avg_interest=1.0,
+            trendreq_factory=lambda: mock_client,
+            delay_sec=0.0,
+        )
+
+    assert res["surviving_count"] == 2
+    kw_lists = [call.kwargs["kw_list"] for call in mock_client.build_payload.call_args_list]
+    assert ["jwt generator", "regex tester"] in kw_lists
+    assert ["paypal fee check", "stripe fee calculator"] in kw_lists
+    # Both equal 50% of their respective benchmarks -> normalized_interest = 25.0 each
+    assert all(c["normalized_interest"] == 25.0 for c in res["candidates"])
+
+
+def test_step3_per_industry_cap_and_related_searches_extraction(tmp_path: Path) -> None:
+    trend_path = tmp_path / "2_trends.json"
+    out_path = tmp_path / "3_audited.json"
+    wave2_path = tmp_path / "3b_wave2.json"
+    cache_dir = tmp_path / "cache"
+
+    candidates = [
+        {"keyword": "dev tool 1", "industry": "dev_ai", "normalized_interest": 30.0, "avg_interest": 30.0, "peak_interest": 50.0, "trend_slope": "growing", "trend_slope_value": 0.2},
+        {"keyword": "dev tool 2", "industry": "dev_ai", "normalized_interest": 20.0, "avg_interest": 20.0, "peak_interest": 40.0, "trend_slope": "stable", "trend_slope_value": 0.0},
+        {"keyword": "fin tool 1", "industry": "fintech_freelance", "normalized_interest": 25.0, "avg_interest": 25.0, "peak_interest": 45.0, "trend_slope": "growing", "trend_slope_value": 0.3},
+        {"keyword": "fin tool 2", "industry": "fintech_freelance", "normalized_interest": 10.0, "avg_interest": 10.0, "peak_interest": 20.0, "trend_slope": "stable", "trend_slope_value": 0.0},
+    ]
+    trend_path.write_text(json.dumps({"candidates": candidates}), encoding="utf-8")
+
+    mock_session = MagicMock()
+    mock_session.post.side_effect = [
+        MagicMock(
+            json=lambda: {
+                "organic": [{"position": 1, "title": "Blog", "link": "https://indie.dev/jwt", "snippet": "..."}],
+                "relatedSearches": [
+                    {"query": "jwt payload decoder"},
+                    {"query": "jwt login error"},  # blocked by PRE_SERP_BLOCKLIST_PATTERNS
+                ],
+                "peopleAlsoAsk": [{"question": "How do I decode a JWT?"}],
+            }
+        ),
+        MagicMock(
+            json=lambda: {
+                "organic": [{"position": 1, "title": "Yotpo", "link": "https://indie-fin.com/stripe", "snippet": "..."}],
+                "relatedSearches": [{"query": "stripe payout calculator"}],
+            }
+        ),
+    ]
+
+    def fake_gen(*, model, contents, config):
+        kw = contents.split("Target keyword: ")[1].splitlines()[0].strip()
+        verdict = "BUILD" if kw == "dev tool 1" else "SKIP"
+        audit = SerpAuditResult(
+            keyword=kw,
+            has_clear_tool_intent=(verdict == "BUILD"),
+            google_widget_blocks_clicks=False,
+            weak_serp_score=8 if verdict == "BUILD" else 3,
+            weakness_reasons=["Weak SERP"],
+            estimated_rpm_tier="High",
+            execution_type="Client-Side",
+            verdict=verdict,
+        )
+        return SimpleNamespace(parsed=audit, text=audit.model_dump_json())
+
+    mock_genai = MagicMock()
+    mock_genai.models.generate_content.side_effect = fake_gen
+
+    res = run_serp_audit(
+        input_path=trend_path,
+        output_path=out_path,
+        wave2_output_path=wave2_path,
+        cache_dir=cache_dir,
+        max_per_industry=1,  # 1 per industry -> 2 total (dev tool 1 + fin tool 1)
+        serper_api_key="test-key",
+        gemini_api_key="test-key",
+        session=mock_session,
+        genai_client_factory=lambda _: mock_genai,
+        gemini_delay_sec=0.0,
+    )
+
+    assert res["audited_count"] == 2
+    assert res["build_count"] == 1
+    assert res["wave2_related_count"] == 1
+    wave2_data = json.loads(wave2_path.read_text(encoding="utf-8"))
+    # Only BUILD opportunity's non-blocked relatedSearch survives ('stripe payout calculator' belongs to SKIP).
+    assert [k["keyword"] for k in wave2_data["keywords"]] == ["jwt payload decoder"]
+    assert wave2_data["keywords"][0]["industry"] == "dev_ai"
+
+
+def test_step3b_sitemap_miner_xml_robots_and_slugs(tmp_path: Path) -> None:
+    assert is_skipped_domain("www.adobe.com") is True
+    assert is_skipped_domain("docs.github.com") is True
+    assert is_skipped_domain("help.fiverr.com") is True
+    assert is_skipped_domain("support.google.com") is True
+    assert is_skipped_domain("indiecalc.io") is False
+
+    assert slug_url_to_keyword("https://indiecalc.io/stripe-international-fee-calculator") == "stripe international fee calculator"
+    assert slug_url_to_keyword("https://indiecalc.io/blog/how-to-build-tools") is None
+    assert slug_url_to_keyword("https://indiecalc.io/hc/en-us/articles/360010140357-phone-verification") is None
+    assert slug_url_to_keyword("https://indiecalc.io/creaci%c3%b3n-de-un-servicio") is None
+    assert slug_url_to_keyword("https://indiecalc.io/privacy-policy") is None
+    assert slug_url_to_keyword("https://indiecalc.io/stripe-login-error") is None
+
+    sitemap_index_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <sitemap><loc>https://indiecalc.io/sitemap-tools.xml</loc></sitemap>
+      <sitemap><loc>https://indiecalc.io/sitemap-extra.xml</loc></sitemap>
+      <sitemap><loc>https://indiecalc.io/sitemap-ignored3.xml</loc></sitemap>
+    </sitemapindex>"""
+    child_xml_1 = """<?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <url><loc>https://indiecalc.io/stripe-international-fee-calculator</loc></url>
+      <url><loc>https://indiecalc.io/privacy-policy</loc></url>
+    </urlset>"""
+    child_xml_2 = """<?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <url><loc>https://indiecalc.io/upwork-freelancer-fee-calculator.html</loc></url>
+    </urlset>"""
+    robots_txt = "User-agent: *\nSitemap: https://robotsonly.dev/custom-sitemap.xml\n"
+    robots_sitemap_xml = """<urlset><url><loc>https://robotsonly.dev/yaml-to-json-validator</loc></url></urlset>"""
+
+    audited_path = tmp_path / "3_audited.json"
+    out_path = tmp_path / "3c_sitemap.json"
+    cache_dir = tmp_path / "cache"
+    audited_path.write_text(
+        json.dumps(
+            {
+                "opportunities": [
+                    {
+                        "keyword": "stripe fee calculator",
+                        "industry": "fintech_freelance",
+                        "top_domains": ["github.com", "indiecalc.io", "robotsonly.dev"],
+                        "audit": {"verdict": "BUILD"},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_get(url, **kwargs):
+        mapping = {
+            "https://indiecalc.io/sitemap.xml": (200, sitemap_index_xml),
+            "https://indiecalc.io/sitemap-tools.xml": (200, child_xml_1),
+            "https://indiecalc.io/sitemap-extra.xml": (200, child_xml_2),
+            "https://robotsonly.dev/sitemap.xml": (404, ""),
+            "https://robotsonly.dev/robots.txt": (200, robots_txt),
+            "https://robotsonly.dev/custom-sitemap.xml": (200, robots_sitemap_xml),
+        }
+        status, text = mapping[url]
+        return SimpleNamespace(status_code=status, text=text)
+
+    mock_session = MagicMock()
+    mock_session.get.side_effect = fake_get
+
+    res = run_sitemap_miner(
+        input_path=audited_path,
+        output_path=out_path,
+        cache_dir=cache_dir,
+        session=mock_session,
+        delay_sec=0.0,
+    )
+
+    assert res["domains_checked"] == 2
+    assert res["domains_skipped_blocklist"] == 1
+    assert res["total_keywords"] == 3
+    kws = {k["keyword"] for k in res["keywords"]}
+    assert kws == {
+        "stripe international fee calculator",
+        "upwork freelancer fee calculator",
+        "yaml to json validator",
+    }
+
+    # Re-run must be 100% cache hit.
+    mock_session.get.reset_mock()
+    res_cached = run_sitemap_miner(
+        input_path=audited_path,
+        output_path=out_path,
+        cache_dir=cache_dir,
+        session=mock_session,
+        delay_sec=0.0,
+    )
+    assert res_cached["network_calls"] == 0
+    mock_session.get.assert_not_called()
+
+
+def test_cli_multi_industry_and_wave2_dry_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / "data" / "cache")
+    monkeypatch.setattr(config, "RAW_KEYWORDS_PATH", tmp_path / "data" / "1_raw_keywords.json")
+    monkeypatch.setattr(config, "TREND_FILTERED_PATH", tmp_path / "data" / "2_trend_filtered.json")
+    monkeypatch.setattr(config, "AUDITED_OPPORTUNITIES_PATH", tmp_path / "data" / "3_audited_opportunities.json")
+    monkeypatch.setattr(config, "WAVE2_RELATED_KEYWORDS_PATH", tmp_path / "data" / "3b_wave2_related_keywords.json")
+    monkeypatch.setattr(config, "SITEMAP_KEYWORDS_PATH", tmp_path / "data" / "3c_sitemap_keywords.json")
+
+    with (
+        patch("requests.Session.get", side_effect=AssertionError("No GET in dry-run")),
+        patch("requests.Session.post", side_effect=AssertionError("No POST in dry-run")),
+    ):
+        report = cli.run_dry_run(["1", "2", "3", "3b", "4"], industry="all")
+    assert len(report["industries"]) == 9
+    assert report["stages"]["step1"]["total_queries"] == 9 * 8 * 7
+    assert report["stages"]["step3"]["max_estimated_serper_credits"] == 225
+
+    # Verify Wave 2 deduplication excludes already-audited keywords.
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    config.AUDITED_OPPORTUNITIES_PATH.write_text(
+        json.dumps({"opportunities": [{"keyword": "existing tool"}]}),
+        encoding="utf-8",
+    )
+    config.WAVE2_RELATED_KEYWORDS_PATH.write_text(
+        json.dumps(
+            {
+                "keywords": [
+                    {"keyword": "existing tool", "industry": "dev_ai", "parent_keyword": "jwt", "source": "serper_related"},
+                    {"keyword": "jwt secret generator", "industry": "dev_ai", "parent_keyword": "jwt", "source": "serper_related"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    config.SITEMAP_KEYWORDS_PATH.write_text(
+        json.dumps(
+            {
+                "keywords": [
+                    {"keyword": "jwt secret generator", "industry": "dev_ai", "source_domain": "jwt.io"},
+                    {"keyword": "dmarc record visualizer", "industry": "infra_dns", "source_domain": "dmarc.dev"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = cli.load_wave2_candidates(
+        related_path=config.WAVE2_RELATED_KEYWORDS_PATH,
+        sitemap_path=config.SITEMAP_KEYWORDS_PATH,
+        audited_path=config.AUDITED_OPPORTUNITIES_PATH,
+        raw_path=config.RAW_KEYWORDS_PATH,
+    )
+    assert [x["keyword"] for x in loaded] == ["jwt secret generator", "dmarc record visualizer"]
 
