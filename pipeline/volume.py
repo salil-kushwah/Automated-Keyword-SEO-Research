@@ -29,8 +29,12 @@ def _is_usable(keyword: str) -> bool:
     )
 
 
-def load_keyword_pool(workspace: config.Workspace, industry: str = "all") -> list[dict[str, Any]]:
+def load_keyword_pool(
+    workspace: config.Workspace, industry: str = "all", too_hard: frozenset[str] = frozenset()
+) -> list[dict[str, Any]]:
     """Merge every discovery source into one clean, unique keyword list.
+
+    Related searches of `too_hard` keywords are left out: giant sites usually own those too.
 
     Filters run here on every load, so a rule change also applies to keywords found earlier.
     """
@@ -42,6 +46,8 @@ def load_keyword_pool(workspace: config.Workspace, industry: str = "all") -> lis
         found.append((row["keyword"], str(row.get("industry") or "general"), "audited"))
     for row in audited:
         audit = row.get("audit") or {}
+        if normalize_gkp_keyword(row["keyword"]) in too_hard:
+            continue
         if not audit.get("has_clear_tool_intent") or audit.get("is_navigational"):
             continue
         for related in row.get("related_searches") or []:
@@ -68,20 +74,24 @@ def group_by_canonical(pool: list[dict[str, Any]]) -> dict[str, list[dict[str, A
     return groups
 
 
-def keywords_needing_volume(workspace: config.Workspace, industry: str = "all") -> list[dict[str, Any]]:
+def keywords_needing_volume(
+    workspace: config.Workspace, industry: str = "all", too_hard: frozenset[str] = frozenset()
+) -> list[dict[str, Any]]:
     """Return one representative per variant group that Keyword Planner has not been asked about."""
     gkp = load_gkp_lookup(workspace.gkp)
     missing = []
-    for members in group_by_canonical(load_keyword_pool(workspace, industry)).values():
+    for members in group_by_canonical(load_keyword_pool(workspace, industry, too_hard)).values():
         if any(gkp.get(m["keyword"]) is not None for m in members):
             continue
         missing.append(min(members, key=lambda m: (len(m["keyword"]), m["keyword"])))
     return sorted(missing, key=lambda m: (not has_tool_word(m["keyword"]), m["industry"], m["keyword"]))
 
 
-def export_gkp_batches(workspace: config.Workspace, industry: str = "all") -> dict[str, Any]:
+def export_gkp_batches(
+    workspace: config.Workspace, industry: str = "all", too_hard: frozenset[str] = frozenset()
+) -> dict[str, Any]:
     """Write paste-ready keyword lists (one per line) and remove outdated ones."""
-    missing = keywords_needing_volume(workspace, industry)
+    missing = keywords_needing_volume(workspace, industry, too_hard)
     # Phrases without a tool word are mostly junk; only keep those Gemini does not reject.
     unclear = {m["keyword"]: m["industry"] for m in missing if not has_tool_word(m["keyword"])}
     labels = triage_keywords(unclear)

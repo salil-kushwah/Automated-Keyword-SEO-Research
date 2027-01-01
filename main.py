@@ -136,7 +136,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     # Last, so the lists include everything discovered above.
     if "volume" in steps:
-        _print_batches(export_gkp_batches(workspace, args.industry))
+        ranked = run_rank(workspace, fx_override=args.fx_to_usd)["rows"]
+        too_hard = frozenset(k for r in ranked if r["verdict"] == "TOO_HARD" for k in (r["keyword"], *r["variants"]))
+        _print_batches(export_gkp_batches(workspace, args.industry, too_hard))
     return 2 if stopped else 0
 
 

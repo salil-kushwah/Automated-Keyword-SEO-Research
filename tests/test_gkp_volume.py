@@ -166,3 +166,10 @@ def test_same_searches_key_needs_bids() -> None:
     entry = {"monthly_searches": 5000, "cpc_low": 33.47, "cpc_high": 464.79}
     assert same_searches_key(entry) == same_searches_key(dict(entry))
     assert same_searches_key({"monthly_searches": 5000}) is None
+
+
+def test_related_searches_of_too_hard_keywords_are_left_out(workspace: config.Workspace) -> None:
+    _seed_pool(workspace)
+    wanted = {m["keyword"] for m in keywords_needing_volume(workspace, too_hard=frozenset({"cps test"}))}
+    assert "right click cps test" not in wanted
+    assert "right click cps test" in {m["keyword"] for m in keywords_needing_volume(workspace)}
