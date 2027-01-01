@@ -1,23 +1,30 @@
-"""Stage 3b: Crawl indie competitor sitemaps from BUILD SERPs to uncover hidden tools."""
+"""Mine small competitors' sitemaps for tools they built that we have not considered."""
 
 from __future__ import annotations
 
-import json
+import gzip
 import re
 import time
 import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import requests
 
 import config
+from pipeline.volume import load_audited
 from utils.cache import DiskCache
-from utils.filters import has_stale_year, is_skipped_domain, matches_blocklist
-from utils.storage import atomic_write_json, merge_industry_records
+from utils.domain_rank import DomainRanks, load_domain_ranks
+from utils.filters import (
+    extract_root_domain,
+    has_stale_year,
+    has_tool_word,
+    is_support_subdomain,
+    matches_blocklist,
+)
+from utils.storage import atomic_write_json, load_json, upsert_records
 
 _DATE_ARCHIVE_RE = re.compile(r"/(?:19|20)\d{2}/\d{2}/")
 _LONG_NUMERIC_ID_RE = re.compile(r"\b\d{4,}\b")
@@ -26,68 +33,44 @@ _NON_ENGLISH_STOP_RE = re.compile(
 )
 
 
-def _normalize_host(domain: str) -> str:
-    clean = domain.strip().lower().split(":")[0]
-    return clean[4:] if clean.startswith("www.") else clean
-
-
-def collect_sitemap_candidate_domains(
+def collect_sitemap_domains(
     opportunities: list[dict[str, Any]],
+    ranks: DomainRanks,
     *,
     industry: str = "all",
     max_domains: int = config.MAX_SITEMAP_DOMAINS,
-    skip_domains: set[str] | frozenset[str] | None = None,
-) -> tuple[list[dict[str, str]], int]:
-    """Collect up to `max_domains` unique indie domains, shared round-robin across industries."""
-    by_industry: dict[str, deque[tuple[str, str]]] = defaultdict(deque)
-    seen_per_industry: dict[str, set[str]] = defaultdict(set)
-    skipped_count = 0
-
+    skip_roots: set[str] | None = None,
+) -> list[dict[str, str]]:
+    """Pick small tool sites ranking for real tool searches, shared fairly across industries."""
+    queues: dict[str, deque[str]] = defaultdict(deque)
+    seen: set[str] = set(skip_roots or ())
     for opp in opportunities:
         ind = str(opp.get("industry") or "general")
+        audit = opp.get("audit") or {}
         if industry != "all" and ind != industry:
             continue
-        if opp.get("audit", {}).get("verdict") not in {"BUILD", "CANDIDATE"}:
+        if not audit.get("has_clear_tool_intent") or audit.get("is_navigational"):
             continue
-        for domain in opp.get("top_domains", []):
-            raw_host = str(domain).strip().lower()
-            if not raw_host:
+        for row in audit.get("result_classifications") or []:
+            domain = str(row.get("domain") or "").strip().lower()
+            root = extract_root_domain(domain)
+            if not str(row.get("category")).endswith("_tool") or is_support_subdomain(domain) or root in seen:
                 continue
-            if is_skipped_domain(raw_host, skip_domains=skip_domains):
-                skipped_count += 1
+            rank = ranks.rank(domain)
+            if rank is not None and rank < config.SITEMAP_MIN_DOMAIN_RANK:
                 continue
-            root = _normalize_host(raw_host)
-            if root in seen_per_industry[ind]:
-                continue
-            seen_per_industry[ind].add(root)
-            by_industry[ind].append((raw_host, root))
+            seen.add(root)
+            queues[ind].append(domain)
 
     selected: list[dict[str, str]] = []
-    picked_roots: set[str] = set()
-    industry_keys = list(by_industry.keys())
-
-    while industry_keys and (max_domains <= 0 or len(selected) < max_domains):
-        next_keys: list[str] = []
-        for ind in industry_keys:
-            queue = by_industry[ind]
-            picked = False
-            while queue:
-                raw_host, root = queue.popleft()
-                if root in picked_roots:
-                    continue
-                picked_roots.add(root)
-                selected.append({"domain": raw_host, "industry": ind})
-                picked = True
+    while queues and len(selected) < max_domains:
+        for ind in list(queues):
+            selected.append({"domain": queues[ind].popleft(), "industry": ind})
+            if not queues[ind]:
+                del queues[ind]
+            if len(selected) >= max_domains:
                 break
-            if queue:
-                next_keys.append(ind)
-            if max_domains > 0 and len(selected) >= max_domains:
-                return selected, skipped_count
-            if not picked and not queue:
-                continue
-        industry_keys = next_keys
-
-    return selected, skipped_count
+    return selected
 
 
 def _fetch_text_cached(
@@ -109,8 +92,12 @@ def _fetch_text_cached(
             headers={"User-Agent": "Mozilla/5.0 (compatible; SEOToolResearchBot/1.0)"},
         )
         status_code = int(resp.status_code)
-        text = resp.text if status_code == 200 else ""
-    except requests.RequestException:
+        text = ""
+        if status_code == 200:
+            # Compressed sitemaps arrive as raw gzip bytes, not as an encoded response.
+            is_gzip = resp.content[:2] == b"\x1f\x8b"
+            text = gzip.decompress(resp.content).decode("utf-8", "replace") if is_gzip else resp.text
+    except (requests.RequestException, OSError, EOFError):
         status_code = 0
         text = ""
 
@@ -175,6 +162,9 @@ def slug_url_to_keyword(url: str) -> str | None:
     if not slug or slug.isdigit() or not slug.isascii():
         return None
 
+    if re.search(r"\.[a-z0-9]{2,5}$", slug):  # images, feeds, downloads
+        return None
+
     keyword = re.sub(r"[-_]+", " ", slug)
     keyword = re.sub(r"\s+", " ", keyword).strip().lower()
     words = keyword.split()
@@ -184,7 +174,7 @@ def slug_url_to_keyword(url: str) -> str | None:
         return None
     if _LONG_NUMERIC_ID_RE.search(keyword) or _NON_ENGLISH_STOP_RE.search(keyword):
         return None
-    if matches_blocklist(keyword) or has_stale_year(keyword):
+    if matches_blocklist(keyword) or has_stale_year(keyword) or not has_tool_word(keyword):
         return None
     return keyword
 
@@ -235,7 +225,9 @@ def _mine_domain_urls(
 
     if is_index:
         page_urls: list[str] = []
-        for child_url in locs[:max_child_sitemaps]:
+        # Big sites split sitemaps by type; the ones named after tools are what we came for.
+        ordered = sorted(locs, key=lambda u: not re.search(r"tool|calc|convert|generat|page", u, re.IGNORECASE))
+        for child_url in ordered[:max_child_sitemaps]:
             c_status, c_text, c_cached = _fetch_text_cached(
                 child_url, cache=cache, session=session, timeout_sec=timeout_sec, delay_sec=delay_sec
             )
@@ -250,99 +242,87 @@ def _mine_domain_urls(
 
 
 def run_sitemap_miner(
-    input_path: Path | None = None,
-    output_path: Path | None = None,
-    cache_dir: Path | None = None,
+    workspace: config.Workspace,
+    *,
     industry: str = "all",
     max_domains: int = config.MAX_SITEMAP_DOMAINS,
-    max_child_sitemaps: int = config.MAX_CHILD_SITEMAPS,
-    max_keywords: int = config.MAX_SITEMAP_KEYWORDS,
-    max_per_domain: int = config.MAX_KEYWORDS_PER_DOMAIN,
+    ranks: DomainRanks | None = None,
     session: requests.Session | None = None,
-    timeout_sec: int = config.SITEMAP_TIMEOUT_SEC,
     delay_sec: float = config.SITEMAP_DELAY_SEC,
 ) -> dict[str, Any]:
-    """Crawl indie competitor sitemaps from BUILD results and save tool slug keywords."""
-    in_file = Path(input_path or config.AUDITED_OPPORTUNITIES_PATH)
-    out_file = Path(output_path or config.SITEMAP_KEYWORDS_PATH)
-    if not in_file.exists():
-        raise FileNotFoundError(
-            f"Stage 3 output not found at {in_file}. Run step 3 first."
+    """Crawl sitemaps of sites not mined before and add their tool keywords."""
+    opportunities = load_audited(workspace)
+    if ranks is None:
+        ranks = load_domain_ranks(
+            str(c.get("domain") or "")
+            for opp in opportunities
+            for c in (opp.get("audit") or {}).get("result_classifications") or []
         )
-
-    data = json.loads(in_file.read_text(encoding="utf-8"))
-    opportunities = data.get("opportunities", []) if isinstance(data, dict) else data
-    domains, skipped_domains_count = collect_sitemap_candidate_domains(
-        opportunities,
-        industry=industry,
-        max_domains=max_domains,
+    existing = load_json(workspace.sitemap_keywords, {})
+    mined_before = set(existing.get("domains_mined") or [])
+    domains = collect_sitemap_domains(
+        opportunities, ranks, industry=industry, max_domains=max_domains, skip_roots=mined_before
     )
 
-    cache = DiskCache(Path(cache_dir or config.CACHE_DIR), namespace="sitemaps")
+    cache = DiskCache(config.CACHE_DIR, namespace="sitemaps")
     http = session or requests.Session()
-
-    seen_keywords: set[str] = {
-        str(opp.get("keyword") or "").strip().lower()
-        for opp in opportunities
-        if opp.get("keyword")
-    }
-    mined_keywords: list[dict[str, Any]] = []
-    cache_hits = 0
-    network_calls = 0
+    seen = {str(opp["keyword"]).strip().lower() for opp in opportunities}
+    mined: list[dict[str, Any]] = []
+    cache_hits = network_calls = 0
 
     for entry in domains:
-        domain = entry["domain"]
-        ind = entry["industry"]
-        urls, d_hits, d_calls = _mine_domain_urls(
-            domain=domain,
+        urls, hits, calls = _mine_domain_urls(
+            domain=entry["domain"],
             cache=cache,
             session=http,
-            timeout_sec=timeout_sec,
+            timeout_sec=config.SITEMAP_TIMEOUT_SEC,
             delay_sec=delay_sec,
-            max_child_sitemaps=max_child_sitemaps,
+            max_child_sitemaps=config.MAX_CHILD_SITEMAPS,
         )
-        cache_hits += d_hits
-        network_calls += d_calls
-
+        cache_hits += hits
+        network_calls += calls
+        mined_before.add(extract_root_domain(entry["domain"]))
         domain_hits = 0
         for url in urls:
-            kw = slug_url_to_keyword(url)
-            if not kw or kw in seen_keywords:
+            keyword = slug_url_to_keyword(url)
+            if not keyword or keyword in seen:
                 continue
-            seen_keywords.add(kw)
-            mined_keywords.append(
+            seen.add(keyword)
+            mined.append(
                 {
                     "schema_version": config.DATA_SCHEMA_VERSION,
-                    "keyword": kw,
-                    "industry": ind,
-                    "source_domain": domain,
+                    "keyword": keyword,
+                    "industry": entry["industry"],
+                    "source_domain": entry["domain"],
                     "source_url": url,
                 }
             )
             domain_hits += 1
-            if (max_per_domain > 0 and domain_hits >= max_per_domain) or len(mined_keywords) >= max_keywords:
+            if domain_hits >= config.MAX_KEYWORDS_PER_DOMAIN:
                 break
-        if len(mined_keywords) >= max_keywords:
+        if len(mined) >= config.MAX_SITEMAP_KEYWORDS:
             break
 
-    merged_keywords = merge_industry_records(
-        out_file,
+    merged = upsert_records(
+        workspace.sitemap_keywords,
         list_key="keywords",
-        new_records=mined_keywords,
-        industry=industry,
+        new_records=mined,
         expected_schema_version=config.DATA_SCHEMA_VERSION,
     )
-    payload: dict[str, Any] = {
-        "schema_version": config.DATA_SCHEMA_VERSION,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "industry_filter": industry,
+    atomic_write_json(
+        workspace.sitemap_keywords,
+        {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "domains_mined": sorted(mined_before),
+            "total_keywords": len(merged),
+            "keywords": merged,
+        },
+    )
+    return {
         "domains_checked": len(domains),
-        "domains_skipped_blocklist": skipped_domains_count,
+        "new_keywords": len(mined),
+        "total_keywords": len(merged),
         "cache_hits": cache_hits,
         "network_calls": network_calls,
-        "total_keywords": len(merged_keywords),
-        "keywords": merged_keywords,
     }
-    atomic_write_json(out_file, payload)
-    return payload
-
