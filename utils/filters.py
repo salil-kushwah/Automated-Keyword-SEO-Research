@@ -61,7 +61,7 @@ _TOOL_WORD_RE = re.compile(
     r"formatters?|editors?|viewers?|parsers?|encoders?|decoders?|encode|decode|makers?|builders?|creators?|"
     r"estimators?|analy[sz]ers?|optimi[sz]ers?|compressors?|minifiers?|counters?|timers?|translators?|"
     r"simulators?|planners?|trackers?|lookup|finders?|visuali[sz]ers?|previewers?|preview|pickers?|scanners?|"
-    r"debuggers?|unscramblers?|resizers?|spinners?|diff|beautifiers?|graders?|solvers?)\b",
+    r"debuggers?|unscramblers?|helpers?|comparison|resizers?|spinners?|diff|beautifiers?|graders?|solvers?)\b",
     flags=re.IGNORECASE,
 )
 _CONVERSION_RE = re.compile(r"^(?!(?:how|where|when|what|ways?|shipping|flights?|guide|introduction|intro|welcome|back|add|translate)\b)(?:\S+ ){1,2}to \S+(?: \S+)?$", re.IGNORECASE)
