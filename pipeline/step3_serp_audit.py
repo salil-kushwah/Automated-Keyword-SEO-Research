@@ -23,7 +23,11 @@ from utils.filters import (
     matches_blocklist,
 )
 from utils.keyword_planner import load_gkp_metrics
-from utils.llm import default_genai_client_factory, generate_structured_json
+from utils.llm import (
+    GeminiDailyQuotaError,
+    default_genai_client_factory,
+    generate_structured_json,
+)
 from utils.storage import atomic_write_json, upsert_records
 
 SERP_AUDIT_PROMPT_VERSION = "v6"
@@ -180,19 +184,43 @@ def get_cached_serp(
     num_results: int = config.SERPER_NUM_RESULTS,
     hl: str = config.SERPER_HL,
 ) -> dict[str, Any] | None:
-    """Lookup Serper cache by `(q, gl, hl, num)` without reusing mismatched `num=5` caches."""
-    structured = cache.get(make_serper_cache_key(keyword, gl=gl, num_results=num_results, hl=hl))
+    """Lookup Serper cache, reusing existing 5-result SERPs when `num_results=10` misses."""
+    gl_clean = gl.lower()
+    hl_clean = hl.lower()
+    structured = cache.get(
+        make_serper_cache_key(keyword, gl=gl_clean, num_results=num_results, hl=hl_clean)
+    )
     if isinstance(structured, dict):
         return structured
-    if gl.lower() == "us" and hl.lower() == "en":
+
+    if int(num_results) > 5:
+        fallback_5_keys: list[dict[str, Any]] = [
+            make_serper_cache_key(keyword, gl=gl_clean, num_results=5, hl=hl_clean),
+        ]
+        if hl_clean == "en":
+            fallback_5_keys.append({"q": keyword, "gl": gl_clean, "num": 5})
+            fallback_5_keys.append({"q": keyword, "gl": gl_clean})
+        for fk in fallback_5_keys:
+            hit = cache.get(fk)
+            if isinstance(hit, dict):
+                return hit
+
+    if gl_clean == "us" and hl_clean == "en":
         legacy_env = cache.get_envelope(keyword)
         if isinstance(legacy_env, dict):
             legacy_resp = legacy_env.get("response")
             legacy_meta = legacy_env.get("metadata") or {}
+            legacy_gl = str(legacy_meta.get("gl") or "us").lower()
             legacy_num = legacy_meta.get("num")
-            if isinstance(legacy_resp, dict) and legacy_num is not None and int(legacy_num) == int(num_results):
-                return legacy_resp
-            if isinstance(legacy_resp, dict) and legacy_num is None and int(num_results) == 5:
+            if (
+                isinstance(legacy_resp, dict)
+                and legacy_gl == "us"
+                and (
+                    legacy_num is None
+                    or int(legacy_num) == int(num_results)
+                    or (int(num_results) > 5 and int(legacy_num) == 5)
+                )
+            ):
                 return legacy_resp
     return None
 
@@ -464,14 +492,11 @@ def _audit_serp_with_gemini_raw(
     serp_summary: dict[str, Any],
     cache: DiskCache,
     gemini_api_key: str | None = None,
-    gemini_api_keys: list[str] | None = None,
     client: Any | None = None,
     client_factory: Callable[[str], Any] = default_genai_client_factory,
     model_name: str = config.GEMINI_MODEL,
     fallback_models: list[str] | None = None,
     exhausted_models: set[str] | None = None,
-    exhausted_per_key: dict[int, set[str]] | None = None,
-    key_state: dict[str, int] | None = None,
     model_used_out: list[str] | None = None,
     monthly_searches: int | None = None,
     review_reasons_out: list[str] | None = None,
@@ -511,26 +536,18 @@ def _audit_serp_with_gemini_raw(
             )
 
     prompt = build_serp_audit_prompt(keyword, serp_summary)
-    if gemini_api_keys is not None:
-        resolved_keys = gemini_api_keys
-    elif gemini_api_key is not None:
-        resolved_keys = [gemini_api_key]
-    else:
-        resolved_keys = config.get_gemini_api_keys()
+    api_key = gemini_api_key if gemini_api_key is not None else config.get_gemini_api_key()
     used_models: list[str] = []
     raw_ai, active_client = generate_structured_json(
         prompt=prompt,
         schema=SerpAIClassification,
         model_name=model_name,
         temperature=0.1,
-        api_key=gemini_api_key,
-        api_keys=resolved_keys,
+        api_key=api_key,
         client=client,
         client_factory=client_factory,
         fallback_models=fallbacks,
         exhausted_models=exhausted_models,
-        exhausted_per_key=exhausted_per_key,
-        key_state=key_state,
         used_model_out=used_models,
     )
     actual_model = used_models[0] if used_models else model_name
@@ -759,6 +776,9 @@ def _flush_stage3_progress(
     serper_calls: int,
     gemini_cache_hits: int,
     gemini_calls: int,
+    partial: bool = False,
+    stopped_reason: str | None = None,
+    stopped_at_keyword: str | None = None,
 ) -> dict[str, Any]:
     """Upsert completed audits + wave 2 keywords without deleting unreached or wave 2 rows."""
     merged_opportunities = upsert_records(
@@ -794,6 +814,7 @@ def _flush_stage3_progress(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "industry_filter": industry,
         "max_per_industry_cap": max_per_industry,
+        "partial": partial,
         "audited_count": len(merged_opportunities),
         "build_count": sum(1 for item in merged_opportunities if item.get("audit", {}).get("verdict") == "BUILD"),
         "candidate_count": sum(1 for item in merged_opportunities if item.get("audit", {}).get("verdict") == "CANDIDATE"),
@@ -808,6 +829,10 @@ def _flush_stage3_progress(
         "wave2_related_path": str(wave2_file),
         "opportunities": merged_opportunities,
     }
+    if stopped_reason:
+        payload["stopped_reason"] = stopped_reason
+    if stopped_at_keyword:
+        payload["stopped_at_keyword"] = stopped_at_keyword
     atomic_write_json(out_file, payload)
     return payload
 
@@ -854,10 +879,8 @@ def run_serp_audit(
     gemini_cache_hits = 0
     gemini_calls = 0
     exhausted_models: set[str] = set()
-    exhausted_per_key: dict[int, set[str]] = {}
-    key_state: dict[str, int] = {"index": 0}
-    gemini_keys = [gemini_api_key] if gemini_api_key is not None else config.get_gemini_api_keys()
     new_opportunities: list[dict[str, Any]] = []
+    quota_stopped_keyword: str | None = None
 
     gkp_lookup = load_gkp_metrics()
 
@@ -884,21 +907,28 @@ def run_serp_audit(
             serp_extras = extract_serp_extras(raw_serp)
             audit_models_used: list[str] = []
             review_reasons: list[str] = []
-            raw_audit, audit, gemini_cached, gemini_client = _audit_serp_with_gemini_raw(
-                keyword=keyword,
-                serp_summary=serp_summary,
-                cache=gemini_cache,
-                gemini_api_key=gemini_api_key,
-                gemini_api_keys=gemini_keys,
-                client=gemini_client,
-                client_factory=genai_client_factory,
-                exhausted_models=exhausted_models,
-                exhausted_per_key=exhausted_per_key,
-                key_state=key_state,
-                model_used_out=audit_models_used,
-                monthly_searches=int(cand_monthly) if cand_monthly is not None else None,
-                review_reasons_out=review_reasons,
-            )
+            try:
+                raw_audit, audit, gemini_cached, gemini_client = _audit_serp_with_gemini_raw(
+                    keyword=keyword,
+                    serp_summary=serp_summary,
+                    cache=gemini_cache,
+                    gemini_api_key=gemini_api_key,
+                    client=gemini_client,
+                    client_factory=genai_client_factory,
+                    exhausted_models=exhausted_models,
+                    model_used_out=audit_models_used,
+                    monthly_searches=int(cand_monthly) if cand_monthly is not None else None,
+                    review_reasons_out=review_reasons,
+                )
+            except GeminiDailyQuotaError:
+                quota_stopped_keyword = keyword
+                print(
+                    f"  [Step 3] WARNING: Gemini daily quota (RPD) exhausted at '{keyword}' "
+                    f"({len(new_opportunities)}/{len(candidates)} completed). "
+                    "Saving progress so the run can be resumed later.",
+                    flush=True,
+                )
+                break
             if gemini_cached:
                 gemini_cache_hits += 1
             else:
@@ -974,6 +1004,9 @@ def run_serp_audit(
         serper_calls=serper_calls,
         gemini_cache_hits=gemini_cache_hits,
         gemini_calls=gemini_calls,
+        partial=(quota_stopped_keyword is not None),
+        stopped_reason="gemini_daily_quota" if quota_stopped_keyword else None,
+        stopped_at_keyword=quota_stopped_keyword,
     )
     final_payload["gl"] = gl
     final_payload["hl"] = hl

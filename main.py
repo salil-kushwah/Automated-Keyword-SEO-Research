@@ -509,6 +509,16 @@ def run_wave2_pipeline(industry: str = "all") -> dict[str, Any]:
     print(
         f"[Wave 2 / Step 3] Done: audited={res3['audited_count']}, build_verdicts={res3['build_count']}"
     )
+    if res3.get("partial"):
+        print(
+            "[Wave 2 / Step 3] WARNING: Gemini daily quota hit; partial progress cached and saved."
+        )
+        return {
+            "wave2_candidates": len(candidates),
+            "step2": res2,
+            "step3": res3,
+            "stopped_early": True,
+        }
 
     merged = merge_audited_opportunities(
         config.AUDITED_OPPORTUNITIES_PATH,
@@ -519,6 +529,14 @@ def run_wave2_pipeline(industry: str = "all") -> dict[str, Any]:
     )
 
     res4 = run_cluster_and_export(industry=industry)
+    if res4.get("stopped"):
+        print("[Wave 2 / Step 4] Stopped: no compatible rows found; no output written.")
+        return {"wave2_candidates": len(candidates), "step2": res2, "step3": res3, "step4": res4}
+    if res4.get("partial"):
+        print(
+            f"[Wave 2 / Step 4] WARNING: Gemini daily quota hit during blueprint; CSV saved -> {res4['csv_path']}"
+        )
+        return {"wave2_candidates": len(candidates), "step2": res2, "step3": res3, "step4": res4, "stopped_early": True}
     print(
         f"[Wave 2 / Step 4] Done: ranked={res4['total_ranked']} -> {res4['csv_path']} | "
         f"blueprint ({res4['top_blueprint_count']} tools, {res4['cluster_count']} clusters) -> {res4['blueprint_path']}"
@@ -636,6 +654,13 @@ def run_pipeline(
             f"candidate_verdicts={res3.get('candidate_count', 0)}, build_verdicts={res3['build_count']}, "
             f"wave2_related={res3['wave2_related_count']} (serper_calls={res3['serper_calls']}, gemini_calls={res3['gemini_calls']})"
         )
+        if res3.get("partial"):
+            print(
+                "[Step 3] WARNING: Stopped early due to Gemini daily quota limit. "
+                "Completed audits were cached and saved; re-run `--step 3` later to resume."
+            )
+            results["stopped_early"] = True
+            return results
 
     if "3b" in steps:
         print(f"[Step 3b] Mining indie competitor sitemaps from BUILD results (industry={industry})...")
@@ -654,10 +679,19 @@ def run_pipeline(
             else run_cluster_and_export(industry=industry)
         )
         results["step4"] = res4
-        print(
-            f"[Step 4] Done: ranked={res4['total_ranked']} ({res4['total_build']} BUILD) -> {res4['csv_path']} | "
-            f"blueprint ({res4['top_blueprint_count']} tools, {res4['cluster_count']} clusters) -> {res4['blueprint_path']}"
-        )
+        if res4.get("stopped"):
+            print("[Step 4] Stopped: no compatible opportunity rows found; no output written.")
+        elif res4.get("partial"):
+            print(
+                f"[Step 4] WARNING: Stopped early on Gemini daily quota during blueprint. "
+                f"Ranked CSV saved -> {res4['csv_path']}; re-run `--step 4` later to generate blueprint."
+            )
+            results["stopped_early"] = True
+        else:
+            print(
+                f"[Step 4] Done: ranked={res4['total_ranked']} ({res4['total_build']} BUILD) -> {res4['csv_path']} | "
+                f"blueprint ({res4['top_blueprint_count']} tools, {res4['cluster_count']} clusters) -> {res4['blueprint_path']}"
+            )
 
     return results
 

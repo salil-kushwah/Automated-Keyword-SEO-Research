@@ -14,7 +14,6 @@ load_dotenv(BASE_DIR / ".env")
 DATA_DIR = BASE_DIR / "data"
 CACHE_DIR = DATA_DIR / "cache"
 OUTPUT_DIR = BASE_DIR / "output"
-API_KEYS_PATH = BASE_DIR / "api keys.txt"
 
 # Schema version for persisted keyword/opportunity artifacts (excludes older/unversioned rows on rerun/ranking).
 DATA_SCHEMA_VERSION = 2
@@ -23,7 +22,7 @@ DATA_SCHEMA_VERSION = 2
 CACHE_MAX_AGE_DAYS: dict[str, int | None] = {
     "autocomplete": 30,
     "trends": 14,
-    "serper": 14,
+    "serper": None,
     "gemini": 30,
     "sitemaps": 30,
     "blueprint": 30,
@@ -695,53 +694,11 @@ def get_industry_rpm_tier(industry: str | None) -> str:
     return "Low"
 
 
-def _read_keys_from_file(path: Path, service_prefix: str) -> list[str]:
-    """Read comma-separated API keys for `service_prefix` from an optional untracked keys file."""
-    if not path.exists():
-        return []
-    keys: list[str] = []
-    prefix_lower = service_prefix.strip().lower()
-    for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        lhs, rhs = line.split("=", 1)
-        if lhs.strip().lower() in {prefix_lower, f"{prefix_lower}_api_key", f"{prefix_lower}_api_keys"}:
-            for token in rhs.split(","):
-                clean = token.strip().strip('"').strip("'")
-                if clean and clean not in keys:
-                    keys.append(clean)
-    return keys
-
-
-def get_gemini_api_keys(fallback_file: Path | None = None) -> list[str]:
-    """Return ordered Gemini API keys from `.env` (`GEMINI_API_KEY`/`GEMINI_API_KEYS`) and `api keys.txt`."""
-    keys: list[str] = []
-    for env_name in ("GEMINI_API_KEYS", "GEMINI_API_KEY"):
-        raw = os.getenv(env_name, "").strip()
-        if not raw:
-            continue
-        for token in raw.split(","):
-            clean = token.strip().strip('"').strip("'")
-            if clean and clean not in keys:
-                keys.append(clean)
-    key_file = fallback_file if fallback_file is not None else API_KEYS_PATH
-    for clean in _read_keys_from_file(key_file, "gemini"):
-        if clean not in keys:
-            keys.append(clean)
-    return keys
-
-
 def get_serper_api_key() -> str:
-    """Return SERPER_API_KEY from the environment (with optional `api keys.txt` fallback)."""
-    env_val = os.getenv("SERPER_API_KEY", "").strip()
-    if env_val:
-        return env_val
-    file_keys = _read_keys_from_file(API_KEYS_PATH, "serper")
-    return file_keys[0] if file_keys else ""
+    """Return SERPER_API_KEY from the environment."""
+    return os.getenv("SERPER_API_KEY", "").strip()
 
 
 def get_gemini_api_key() -> str:
-    """Return the primary Gemini API key (env first, then optional `api keys.txt`)."""
-    keys = get_gemini_api_keys()
-    return keys[0] if keys else ""
+    """Return GEMINI_API_KEY from the environment."""
+    return os.getenv("GEMINI_API_KEY", "").strip()

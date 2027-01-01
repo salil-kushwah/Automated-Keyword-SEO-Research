@@ -76,7 +76,6 @@ def _isolate_runtime_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(config, "GKP_IMPORTED_PATH", data_dir / "gkp_keywords.json")
     monkeypatch.setattr(config, "WINNING_TOOLS_CSV_PATH", out_dir / "winning_tools.csv")
     monkeypatch.setattr(config, "SITE_BLUEPRINT_MD_PATH", out_dir / "site_blueprint.md")
-    monkeypatch.setattr(config, "API_KEYS_PATH", tmp_path / "api keys.txt")
 
 
 # ---------------------------------------------------------------------------
@@ -1549,10 +1548,11 @@ def test_locale_cache_keys_and_legacy_us_fallback(tmp_path: Path) -> None:
     serp_cache = DiskCache(tmp_path / "cache", namespace="serper")
     legacy_payload_5 = {"organic": [{"position": i, "link": f"https://a.example/{i}"} for i in range(1, 6)]}
     serp_cache.set("regex tool", legacy_payload_5, metadata={"gl": "us", "num": 5})
-    # Legacy num=5 cache must only match num_results=5, never num_results=10.
+    # Legacy num=5 US cache is reused for num_results=10 too (never reused across countries).
     assert get_cached_serp("regex tool", serp_cache, gl="us", num_results=5) == legacy_payload_5
-    assert get_cached_serp("regex tool", serp_cache, gl="us", num_results=10) is None
+    assert get_cached_serp("regex tool", serp_cache, gl="us", num_results=10) == legacy_payload_5
     assert get_cached_serp("regex tool", serp_cache, gl="ca", num_results=5) is None
+    assert get_cached_serp("regex tool", serp_cache, gl="ca", num_results=10) is None
 
 
 def test_low_demand_stale_year_and_industry_rpm_tier(
@@ -2768,22 +2768,37 @@ def test_cache_ttl_expiry_per_source_and_serper_num_key(
     ac_cache = DiskCache(tmp_path / "cache", namespace="autocomplete")
     tr_cache = DiskCache(tmp_path / "cache", namespace="trends")
 
-    assert serp_cache.max_age_days == config.CACHE_MAX_AGE_DAYS["serper"]
+    assert config.CACHE_MAX_AGE_DAYS["serper"] is None
+    assert serp_cache.max_age_days is None
     assert ac_cache.max_age_days == config.CACHE_MAX_AGE_DAYS["autocomplete"]
 
-    # Serper keys with num=5 vs num=10 are distinct and must not collide.
+    # Serper keys with num=5 vs num=10 are distinct, AND num=10 reuses cached num=5 SERPs!
     k5 = make_serper_cache_key("jwt decoder", gl="us", num_results=5)
     k10 = make_serper_cache_key("jwt decoder", gl="us", num_results=10)
     assert k5 != k10
-    serp_cache.set(k5, {"organic": [{"position": 1}]}, metadata={"num": 5})
+    payload5 = {"organic": [{"position": i, "link": f"https://five{i}.com"} for i in range(1, 6)]}
+    serp_cache.set(k5, payload5, metadata={"num": 5})
 
     mock_session = MagicMock()
     mock_session.post.return_value = MagicMock(
         json=lambda: {"organic": [{"position": i, "link": f"https://ex{i}.com"} for i in range(1, 11)]}
     )
-    # Requesting num=10 must miss the num=5 entry and call Serper API once.
-    res10, from_cache_10 = fetch_serper_serp(
+    # Requesting num=10 reuses the cached 5-result SERP without calling Serper API.
+    res_reused, from_cache_reused = fetch_serper_serp(
         "jwt decoder",
+        serp_cache,
+        serper_api_key="test-key",
+        session=mock_session,
+        gl="us",
+        num_results=10,
+    )
+    assert from_cache_reused is True
+    assert res_reused == payload5
+    assert mock_session.post.call_count == 0
+
+    # Cold keyword without 5-result cache fetches 10 results and stores under num=10 key.
+    res10, from_cache_10 = fetch_serper_serp(
+        "cold keyword",
         serp_cache,
         serper_api_key="test-key",
         session=mock_session,
@@ -2796,7 +2811,7 @@ def test_cache_ttl_expiry_per_source_and_serper_num_key(
 
     # Immediate re-fetch with num=10 hits cache.
     _, from_cache_10_again = fetch_serper_serp(
-        "jwt decoder",
+        "cold keyword",
         serp_cache,
         serper_api_key="test-key",
         session=mock_session,
@@ -2810,15 +2825,22 @@ def test_cache_ttl_expiry_per_source_and_serper_num_key(
     tr_key = make_batch_cache_key(["jwt generator"])
     tr_cache.set(tr_key, {"series": {"jwt generator": [20.0] * 104}}, metadata={"complete_weeks_only": True})
 
-    # Advance clock 15 days -> serper (14d) & trends (14d) expire, autocomplete (30d) stays valid.
+    # Advance clock 15 days -> trends (14d) expires, autocomplete (30d) stays valid, serper never expires.
     monkeypatch.setattr(cache_mod, "get_utc_now", lambda: base_now + timedelta(days=15))
-    assert get_cached_serp("jwt decoder", serp_cache, gl="us", num_results=10) is None
+    assert get_cached_serp("cold keyword", serp_cache, gl="us", num_results=10) == res10
+    assert get_cached_serp("jwt decoder", serp_cache, gl="us", num_results=10) == payload5
     assert _read_trends_cache_entry(tr_cache, tr_key)[0] is None
     assert ac_cache.get("jwt generator") == {"suggestions": ["jwt generator"]}
 
-    # Advance clock 31 days -> autocomplete (30d) also expires.
-    monkeypatch.setattr(cache_mod, "get_utc_now", lambda: base_now + timedelta(days=31))
+    # Advance clock 365 days -> autocomplete expires, serper cache STILL never expires (even without cached_at).
+    monkeypatch.setattr(cache_mod, "get_utc_now", lambda: base_now + timedelta(days=365))
     assert ac_cache.get("jwt generator") is None
+    assert get_cached_serp("cold keyword", serp_cache, gl="us", num_results=10) == res10
+    serp_p = serp_cache.path_for(make_serper_cache_key("cold keyword", gl="us", num_results=10))
+    serp_raw = json.loads(serp_p.read_text(encoding="utf-8"))
+    serp_raw.pop("cached_at", None)
+    serp_p.write_text(json.dumps(serp_raw), encoding="utf-8")
+    assert get_cached_serp("cold keyword", serp_cache, gl="us", num_results=10) == res10
 
     # Cache file lacking cached_at is treated as expired when TTL > 0.
     ac_cache.set("no ts", {"ok": True})
@@ -4072,78 +4094,324 @@ def test_output_csv_breakdown_sources_confidence_reason_and_done_when(tmp_path: 
     assert by_kw["rent vs buy calculator nyt"]["verdict"] == "SKIP"
 
 
-def test_gemini_multi_key_failover_from_api_keys_file(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Exhausting models on primary Gemini key automatically fails over to backup project key without printing secrets."""
-    from pipeline.step3_serp_audit import SerpAIClassification
-
-    keys_file = tmp_path / "api keys.txt"
-    keys_file.write_text(
-        "api keys\nserper = test-serper-secret\ngemini = primary-secret-key, backup-secret-key\n",
+def test_step4_stops_without_writing_when_no_compatible_rows(tmp_path: Path) -> None:
+    """Fix 1: Step 4 stops cleanly without creating or overwriting output when 0 compatible rows exist."""
+    audited_path = config.AUDITED_OPPORTUNITIES_PATH
+    csv_path = config.WINNING_TOOLS_CSV_PATH
+    md_path = config.SITE_BLUEPRINT_MD_PATH
+    audited_path.parent.mkdir(parents=True, exist_ok=True)
+    audited_path.write_text(
+        json.dumps(
+            {
+                "opportunities": [
+                    {
+                        "keyword": "unversioned legacy row",
+                        "industry": "dev_ai",
+                        "audit": {"keyword": "unversioned legacy row", "verdict": "BUILD"},
+                    },
+                    {
+                        "schema_version": 1,
+                        "keyword": "v1 row",
+                        "industry": "dev_ai",
+                        "audit": _make_v3_audit("v1 row", verdict="BUILD").model_dump(),
+                    },
+                ]
+            }
+        ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(config, "API_KEYS_PATH", keys_file)
-    monkeypatch.setenv("GEMINI_API_KEY", "primary-secret-key")
 
-    loaded_keys = config.get_gemini_api_keys()
-    assert loaded_keys == ["primary-secret-key", "backup-secret-key"]
+    mock_genai = MagicMock()
+    res_new = run_cluster_and_export(
+        input_path=audited_path,
+        csv_output_path=csv_path,
+        blueprint_output_path=md_path,
+        gemini_api_key="test-key",
+        genai_client_factory=lambda _k: mock_genai,
+    )
+    assert res_new["stopped"] is True
+    assert res_new["stopped_reason"] == "no_compatible_rows"
+    assert res_new["excluded_outdated_count"] == 2
+    assert res_new["csv_path"] is None
+    assert res_new["blueprint_path"] is None
+    assert not csv_path.exists()
+    assert not md_path.exists()
+    mock_genai.models.generate_content.assert_not_called()
 
-    rpd_err = RuntimeError("429 GenerateRequestsPerDayPerProjectPerModel exceeded")
-    expected_ai = SerpAIClassification(
-        keyword="json formatter",
+    # Pre-existing valid outputs must stay untouched if Step 4 finds 0 compatible rows.
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    csv_path.write_text("keep,existing,csv\n1,2,3\n", encoding="utf-8")
+    md_path.write_text("# Keep existing blueprint\n", encoding="utf-8")
+
+    rc = cli.main(["--step", "4"])
+    assert rc == 0
+    assert csv_path.read_text(encoding="utf-8") == "keep,existing,csv\n1,2,3\n"
+    assert md_path.read_text(encoding="utf-8") == "# Keep existing blueprint\n"
+
+
+def test_serper_reuses_cached_5_result_serps_without_expiry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 2: Step 3 reuses 5-result Serper caches (legacy string, structured num=5, old {q, gl}) forever."""
+    from datetime import datetime, timedelta, timezone
+
+    import utils.cache as cache_mod
+    from pipeline.step3_serp_audit import SerpAIClassification
+
+    old_now = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(cache_mod, "get_utc_now", lambda: old_now)
+
+    cache_dir = tmp_path / "cache"
+    serp_cache = DiskCache(cache_dir, namespace="serper")
+
+    serp_legacy = {
+        "answerBox": {"answer": "42"},
+        "organic": [{"position": i, "link": f"https://legacy{i}.example/tool"} for i in range(1, 6)],
+    }
+    serp_num5 = {
+        "answerBox": {"answer": "42"},
+        "organic": [{"position": i, "link": f"https://num5-{i}.example/tool"} for i in range(1, 6)],
+    }
+    serp_qgl = {
+        "answerBox": {"answer": "42"},
+        "organic": [{"position": i, "link": f"https://qgl-{i}.example/tool"} for i in range(1, 6)],
+    }
+    serp_cache.set("legacy five tool", serp_legacy, metadata={"gl": "us", "num": 5})
+    serp_cache.set(
+        {"q": "structured five tool", "gl": "us", "hl": "en", "num": 5},
+        serp_num5,
+        metadata={"gl": "us", "hl": "en", "num": 5},
+    )
+    serp_cache.set({"q": "old qgl five tool", "gl": "us"}, serp_qgl, metadata={"gl": "us"})
+
+    # Jump 200 days forward -> far past previous 14d Serper TTL; must still hit!
+    monkeypatch.setattr(cache_mod, "get_utc_now", lambda: old_now + timedelta(days=200))
+
+    trend_path = tmp_path / "2_trends.json"
+    trend_path.write_text(
+        json.dumps(
+            {
+                "schema_version": config.DATA_SCHEMA_VERSION,
+                "candidates": [
+                    {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
+                        "keyword": kw,
+                        "industry": "dev_ai",
+                        "normalized_interest": 30.0,
+                        "cross_industry_interest": 30.0,
+                        "trend_slope": "stable",
+                        "demand_status": "measured",
+                    }
+                    for kw in ("legacy five tool", "structured five tool", "old qgl five tool")
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mock_session = MagicMock()
+    mock_session.post.side_effect = AssertionError("Must reuse all 5-result Serper caches without network POST")
+
+    ai_cls = SerpAIClassification(
+        keyword="tool",
         has_clear_tool_intent=True,
         is_navigational=False,
         google_widget_blocks_clicks=False,
         answered_by_one_line_fact=False,
         execution_type="Client-Side",
         result_classifications=[],
-        weakness_reasons=["Forums ranking in top 5"],
+        weakness_reasons=["Forum #1"],
+    )
+    mock_gemini = MagicMock()
+    mock_gemini.models.generate_content.return_value = SimpleNamespace(parsed=ai_cls, text="")
+
+    res = run_serp_audit(
+        input_path=trend_path,
+        output_path=tmp_path / "3_audited.json",
+        wave2_output_path=tmp_path / "3b_wave2.json",
+        cache_dir=cache_dir,
+        serper_api_key="test-serper",
+        gemini_api_key="test-gemini",
+        session=mock_session,
+        genai_client_factory=lambda _k: mock_gemini,
+        gemini_delay_sec=0,
+    )
+    assert res["serper_cache_hits"] == 3
+    assert res["serper_calls"] == 0
+    assert res["audited_count"] == 3
+
+
+def test_gemini_single_key_daily_quota_saves_progress_and_resumes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 3: Remove multi-key rotation; save progress & stop cleanly on Gemini daily quota, then resume."""
+    from pipeline.step3_serp_audit import SerpAIClassification
+
+    # Verify cross-project key rotation helpers/file loading were removed from config.
+    assert not hasattr(config, "get_gemini_api_keys")
+    assert not hasattr(config, "API_KEYS_PATH")
+    monkeypatch.setenv("GEMINI_API_KEY", "single-env-key")
+    assert config.get_gemini_api_key() == "single-env-key"
+
+    trend_path = config.TREND_FILTERED_PATH
+    audited_path = config.AUDITED_OPPORTUNITIES_PATH
+    wave2_path = config.WAVE2_RELATED_KEYWORDS_PATH
+    trend_path.parent.mkdir(parents=True, exist_ok=True)
+    trend_path.write_text(
+        json.dumps(
+            {
+                "schema_version": config.DATA_SCHEMA_VERSION,
+                "candidates": [
+                    {
+                        "schema_version": config.DATA_SCHEMA_VERSION,
+                        "keyword": kw,
+                        "industry": "dev_ai",
+                        "normalized_interest": 40.0,
+                        "cross_industry_interest": 40.0,
+                        "trend_slope": "stable",
+                        "demand_status": "measured",
+                    }
+                    for kw in ("json diff tool", "jwt header tool", "cron check tool")
+                ],
+            }
+        ),
+        encoding="utf-8",
     )
 
-    clients_by_key: dict[str, MagicMock] = {}
+    def _serper_resp(kw: str) -> dict:
+        slug = kw.replace(" ", "-")
+        return {
+            "answerBox": {"answer": "ok"},
+            "organic": [{"position": 1, "link": f"https://forum.example/{slug}", "title": kw}],
+            "relatedSearches": [{"query": f"{kw} free"}],
+        }
 
-    def fake_factory(api_key: str) -> MagicMock:
-        client = MagicMock()
-        if api_key == "primary-secret-key":
-            # Both primary and fallback models on key #1 hit daily quota
-            client.models.generate_content.side_effect = [rpd_err, rpd_err]
-        else:
-            client.models.generate_content.return_value = SimpleNamespace(
-                parsed=expected_ai, text=expected_ai.model_dump_json()
-            )
-        clients_by_key[api_key] = client
-        return client
+    mock_session = MagicMock()
+    mock_session.post.side_effect = [
+        MagicMock(json=lambda: _serper_resp("json diff tool")),
+        MagicMock(json=lambda: _serper_resp("jwt header tool")),
+    ]
 
-    used_models: list[str] = []
-    exhausted_per_key: dict[int, set[str]] = {}
-    key_state: dict[str, int] = {"index": 0}
-    res, active_client = generate_structured_json(
-        prompt="audit",
-        schema=SerpAIClassification,
-        model_name="gemini-3.5-flash-lite",
-        fallback_models=["gemini-3.1-flash-lite"],
-        temperature=0.1,
-        api_keys=loaded_keys,
-        client_factory=fake_factory,
-        exhausted_per_key=exhausted_per_key,
-        key_state=key_state,
-        used_model_out=used_models,
+    ok_1 = SerpAIClassification(
+        keyword="json diff tool",
+        has_clear_tool_intent=True,
+        is_navigational=False,
+        google_widget_blocks_clicks=False,
+        answered_by_one_line_fact=False,
+        execution_type="Client-Side",
+        result_classifications=[{"position": 1, "domain": "forum.example", "category": "forum"}],
+        weakness_reasons=["Forum #1"],
     )
+    rpd_err = RuntimeError("429 GenerateRequestsPerDayPerProjectPerModel exceeded")
 
-    assert res.keyword == "json formatter"
-    assert key_state["index"] == 1
-    assert active_client is clients_by_key["backup-secret-key"]
-    assert used_models == ["gemini-3.5-flash-lite"]
-    assert clients_by_key["backup-secret-key"].models.generate_content.call_args.kwargs["model"] == "gemini-3.5-flash-lite"
+    # 1st audit succeeds; 2nd keyword exhausts all models' daily quota on single project key.
+    mock_gemini_run1 = MagicMock()
+    mock_gemini_run1.models.generate_content.side_effect = [
+        SimpleNamespace(parsed=ok_1, text=""),
+        *[rpd_err] * (1 + len(config.GEMINI_FALLBACK_MODELS)),
+    ]
 
-    # Never log API secrets during failover
-    captured = capsys.readouterr()
-    assert "primary-secret-key" not in captured.out
-    assert "backup-secret-key" not in captured.out
-    assert "Switching to backup API key #2" in captured.out
+    with patch("utils.llm.time.sleep"):
+        partial_res = run_serp_audit(
+            input_path=trend_path,
+            output_path=audited_path,
+            wave2_output_path=wave2_path,
+            cache_dir=config.CACHE_DIR,
+            serper_api_key="test-serper",
+            gemini_api_key="single-env-key",
+            session=mock_session,
+            genai_client_factory=lambda _k: mock_gemini_run1,
+            gemini_delay_sec=0,
+        )
+
+    assert partial_res["partial"] is True
+    assert partial_res["stopped_reason"] == "gemini_daily_quota"
+    assert partial_res["stopped_at_keyword"] == "jwt header tool"
+    assert partial_res["audited_count"] == 1
+    assert partial_res["opportunities"][0]["keyword"] == "json diff tool"
+    assert partial_res["serper_calls"] == 2
+    assert partial_res["gemini_calls"] == 1
+    saved_partial = json.loads(audited_path.read_text(encoding="utf-8"))
+    assert saved_partial["partial"] is True
+    assert [o["keyword"] for o in saved_partial["opportunities"]] == ["json diff tool"]
+
+    # CLI stops cleanly (exit code 2) before Step 3b/4 when Step 3 hits daily quota, making 0 Serper calls on cached kw1/kw2.
+    mock_gemini_cli = MagicMock()
+    mock_gemini_cli.models.generate_content.side_effect = [
+        *[rpd_err] * (1 + len(config.GEMINI_FALLBACK_MODELS)),
+    ]
+    monkeypatch.setenv("SERPER_API_KEY", "test-serper")
+    with (
+        patch("utils.llm.time.sleep"),
+        patch("utils.llm.genai.Client", return_value=mock_gemini_cli),
+        patch("requests.Session.post", side_effect=AssertionError("kw1 & kw2 Serper responses must come from cache")),
+        patch("main.run_harvest", return_value={"total_unique_keywords": 3, "junk_filtered_count": 0, "cache_hits": 0, "network_calls": 0, "empty_seeds": []}),
+        patch("main.run_trends_filter", return_value={"surviving_count": 3, "total_input_keywords": 3, "completed_batches": 1, "total_batches": 1, "cache_hits": 1, "network_calls": 0, "partial": False}),
+        patch("main.run_sitemap_miner", side_effect=AssertionError("Must stop before 3b")),
+        patch("main.run_cluster_and_export", side_effect=AssertionError("Must stop before 4")),
+    ):
+        rc = cli.main(["--step", "all", "--industry", "dev_ai"])
+    assert rc == 2
+
+    # Resume later: kw1 hits BOTH Serper + Gemini caches, kw2 hits cached Serper (0 wasted credits), kw3 runs fresh.
+    ok_2 = ok_1.model_copy(update={"keyword": "jwt header tool"})
+    ok_3 = ok_1.model_copy(update={"keyword": "cron check tool"})
+    mock_session_resume = MagicMock()
+    mock_session_resume.post.side_effect = [
+        MagicMock(json=lambda: _serper_resp("cron check tool")),
+    ]
+    mock_gemini_resume = MagicMock()
+    mock_gemini_resume.models.generate_content.side_effect = [
+        SimpleNamespace(parsed=ok_2, text=""),
+        SimpleNamespace(parsed=ok_3, text=""),
+    ]
+    resumed = run_serp_audit(
+        input_path=trend_path,
+        output_path=audited_path,
+        wave2_output_path=wave2_path,
+        cache_dir=config.CACHE_DIR,
+        serper_api_key="test-serper",
+        gemini_api_key="single-env-key",
+        session=mock_session_resume,
+        genai_client_factory=lambda _k: mock_gemini_resume,
+        gemini_delay_sec=0,
+    )
+    assert resumed["partial"] is False
+    assert resumed["serper_cache_hits"] == 2
+    assert resumed["serper_calls"] == 1
+    assert resumed["gemini_cache_hits"] == 1
+    assert resumed["gemini_calls"] == 2
+    assert {o["keyword"] for o in resumed["opportunities"]} == {
+        "json diff tool",
+        "jwt header tool",
+        "cron check tool",
+    }
+
+    # Step 4 blueprint hitting daily quota still keeps CSV output and leaves existing blueprint untouched.
+    csv_path = config.WINNING_TOOLS_CSV_PATH
+    md_path = config.SITE_BLUEPRINT_MD_PATH
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.write_text("# Prior blueprint\n", encoding="utf-8")
+    mock_bp_quota = MagicMock()
+    mock_bp_quota.models.generate_content.side_effect = [
+        *[rpd_err] * (1 + len(config.GEMINI_FALLBACK_MODELS)),
+    ]
+    with patch("utils.llm.time.sleep"):
+        bp_res = run_cluster_and_export(
+            input_path=audited_path,
+            csv_output_path=csv_path,
+            blueprint_output_path=md_path,
+            cache_dir=config.CACHE_DIR,
+            gemini_api_key="single-env-key",
+            genai_client_factory=lambda _k: mock_bp_quota,
+            gkp_data={"json diff tool": {"monthly_searches": 500, "cpc": 2.0}},
+        )
+    assert bp_res["partial"] is True
+    assert bp_res["stopped_reason"] == "gemini_daily_quota"
+    assert csv_path.exists()
+    assert md_path.read_text(encoding="utf-8") == "# Prior blueprint\n"
 
 
 def test_gkp_free_tier_bucket_midpoints_and_non_usd_currency_handling(tmp_path: Path) -> None:

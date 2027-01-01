@@ -13,7 +13,7 @@ A modular Python CLI pipeline that discovers, demand-filters, SERP-audits, ranks
 | **Stage 3b** (`--step 3b`) | `pipeline/step3b_sitemap_miner.py` | Indie competitor `robots.txt` / `sitemap.xml` | Fair per-industry domain sharing (max `25` domains) -> `data/3c_sitemap_keywords.json` |
 | **Stage 4** (`--step 4`) | `pipeline/step4_cluster_export.py` | Aggregated JSON + GKP metrics + Gemini blueprint | Deduplicated ranked CSV (`output/winning_tools.csv`) + site blueprint (`output/site_blueprint.md`) |
 
-All persisted stage artifacts carry `schema_version = 2` so legacy rows are excluded rather than mixed on reruns. Disk caches under `data/cache/<namespace>/` enforce per-source TTLs (`trends` and `serper`: `14` days; `autocomplete`, `gemini`, `sitemaps`, and `blueprint`: `30` days), and Serper cache keys include query, `gl`, `hl`, and `num`.
+All persisted stage artifacts carry `schema_version = 2` so legacy rows are excluded rather than mixed on reruns. Disk caches under `data/cache/<namespace>/` enforce per-source TTLs (`trends`: `14` days; `autocomplete`, `gemini`, `sitemaps`, and `blueprint`: `30` days; `serper`: no expiry), and Serper cache keys include query, `gl`, `hl`, and `num` while still reusing existing `5`-result caches when `10`-result entries miss.
 
 ## Scoring Breakdown (`0–100`)
 
@@ -53,7 +53,7 @@ Gemini only classifies SERP result types, query intent, and widgets (`SerpAIClas
 - **AI Overview detection via Serper**: Standard Serper payloads often omit Google AI Overviews; when absent from the JSON schema, `has_ai_overview` is recorded honestly as `"unknown"` rather than `"no"`. Step 3 also warns if an entire run detects `0` `answerBox` entries.
 - **Keyword Planner ranges**: Google Ads accounts without active ad spend export volume buckets (e.g. `1K–10K`), which are imported using range midpoints (`demand_source = "gkp_range"`) and capped at `"medium"` confidence.
 - **LLM SERP classification**: Although scoring weights and verdicts are deterministic in Python, per-result category tags, intent flags, and fallback Gemini model selections still reflect model judgment (`model_used` records whichever primary or fallback model actually responded).
-- **Schema & cache upgrades**: Pre-`schema_version = 2` records in `data/` and legacy `num = 5` Serper caches are automatically excluded during reruns until refreshed with `num = 10` SERP fetches and `v6` audits.
+- **Schema & partial resume upgrades**: Pre-`schema_version = 2` records in `data/` are excluded during reruns (`Step 4` stops without writing output if no compatible rows exist). Cached `5`-result Serper responses are reused without expiry, and hitting Gemini's daily quota (`RPD`) saves completed Step 3/Step 4 progress and stops cleanly so the run can be resumed later.
 
 ## Setup
 

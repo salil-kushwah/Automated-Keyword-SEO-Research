@@ -22,7 +22,11 @@ from pipeline.step3_serp_audit import (
 from utils.cache import DiskCache, compute_md5
 from utils.filters import canonicalize_for_dedup, has_stale_year
 from utils.keyword_planner import load_gkp_metrics
-from utils.llm import default_genai_client_factory, generate_structured_json
+from utils.llm import (
+    GeminiDailyQuotaError,
+    default_genai_client_factory,
+    generate_structured_json,
+)
 from utils.storage import filter_compatible_records
 
 BLUEPRINT_PROMPT_VERSION = "v3"
@@ -953,22 +957,17 @@ def generate_site_blueprint(
             return blueprint, True
 
     prompt = build_blueprint_prompt(top_tools)
-    gemini_keys = [gemini_api_key] if gemini_api_key is not None else config.get_gemini_api_keys()
-    exhausted_per_key: dict[int, set[str]] = {}
-    key_state: dict[str, int] = {"index": 0}
+    api_key = gemini_api_key if gemini_api_key is not None else config.get_gemini_api_key()
     used_models: list[str] = []
     blueprint, active_client = generate_structured_json(
         prompt=prompt,
         schema=SiteBlueprint,
         model_name=model_name,
         temperature=0.2,
-        api_key=gemini_api_key,
-        api_keys=gemini_keys,
+        api_key=api_key,
         client=client,
         client_factory=client_factory,
         fallback_models=config.GEMINI_FALLBACK_MODELS,
-        exhausted_per_key=exhausted_per_key,
-        key_state=key_state,
         used_model_out=used_models,
     )
 
@@ -986,13 +985,10 @@ def generate_site_blueprint(
             schema=SiteBlueprint,
             model_name=model_name,
             temperature=0.1,
-            api_key=gemini_api_key,
-            api_keys=gemini_keys,
+            api_key=api_key,
             client=active_client,
             client_factory=client_factory,
             fallback_models=config.GEMINI_FALLBACK_MODELS,
-            exhausted_per_key=exhausted_per_key,
-            key_state=key_state,
             used_model_out=used_models,
         )
         validate_blueprint_tools(blueprint, top_tools)
@@ -1158,6 +1154,30 @@ def run_cluster_and_export(
             f"(expected schema_version={config.DATA_SCHEMA_VERSION}).",
             flush=True,
         )
+    if not compatible_opps:
+        print(
+            "[Step 4] No compatible opportunity rows found; stopping without writing output.",
+            flush=True,
+        )
+        return {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "stopped": True,
+            "stopped_reason": "no_compatible_rows",
+            "total_ranked": 0,
+            "excluded_outdated_count": excluded_outdated_count,
+            "total_build": 0,
+            "total_candidate": 0,
+            "total_low_demand": 0,
+            "total_unknown_demand": 0,
+            "top_blueprint_count": 0,
+            "cluster_count": 0,
+            "top_recommended_hub": "",
+            "blueprint_model": "none",
+            "blueprint_cache_hit": False,
+            "csv_path": None,
+            "blueprint_path": None,
+        }
+
     ranked_df = rank_opportunities_dataframe(
         compatible_opps,
         expected_schema_version=config.DATA_SCHEMA_VERSION,
@@ -1179,13 +1199,38 @@ def run_cluster_and_export(
     top_df = build_df.head(top_n).copy()
     top_tools_payload = top_df.to_dict(orient="records")
     bp_models_used: list[str] = []
-    blueprint, blueprint_cached = generate_site_blueprint(
-        top_tools=top_tools_payload,
-        cache=blueprint_cache,
-        gemini_api_key=gemini_api_key,
-        client_factory=genai_client_factory,
-        model_used_out=bp_models_used,
-    )
+    try:
+        blueprint, blueprint_cached = generate_site_blueprint(
+            top_tools=top_tools_payload,
+            cache=blueprint_cache,
+            gemini_api_key=gemini_api_key,
+            client_factory=genai_client_factory,
+            model_used_out=bp_models_used,
+        )
+    except GeminiDailyQuotaError:
+        print(
+            f"[Step 4] WARNING: Gemini daily quota exhausted while generating blueprint. "
+            f"CSV progress saved to {csv_file}; re-run `--step 4` later to resume blueprint.",
+            flush=True,
+        )
+        return {
+            "schema_version": config.DATA_SCHEMA_VERSION,
+            "partial": True,
+            "stopped_reason": "gemini_daily_quota",
+            "total_ranked": len(ranked_df),
+            "excluded_outdated_count": excluded_outdated_count,
+            "total_build": len(build_df),
+            "total_candidate": len(candidate_df),
+            "total_low_demand": int((ranked_df["verdict"] == "LOW_DEMAND").sum()),
+            "total_unknown_demand": int((ranked_df["verdict"] == "UNKNOWN_DEMAND").sum()),
+            "top_blueprint_count": 0,
+            "cluster_count": 0,
+            "top_recommended_hub": "",
+            "blueprint_model": "none",
+            "blueprint_cache_hit": False,
+            "csv_path": str(csv_file),
+            "blueprint_path": None,
+        }
 
     markdown = render_blueprint_markdown(
         top_df=top_df,
