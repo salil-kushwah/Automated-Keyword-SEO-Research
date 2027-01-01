@@ -13,3 +13,6 @@ data/
 output/
 backups/
 
+
+# Keyword exports
+Keyword Stats*.csv

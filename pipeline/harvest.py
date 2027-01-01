@@ -14,7 +14,19 @@ import requests
 import config
 from utils.cache import DiskCache
 from utils.filters import has_stale_year, matches_blocklist
-from utils.storage import atomic_write_json, merge_industry_records
+from utils.storage import atomic_write_json, upsert_records
+
+
+class AutocompleteResponseError(RuntimeError):
+    """Raised when Google returns something other than suggestions (block page, captcha)."""
+
+
+def is_autocomplete_xml(text: str) -> bool:
+    """Return True only for a genuine suggestions document, even if it holds none."""
+    try:
+        return ET.fromstring(text).tag == "toplevel"
+    except (ET.ParseError, TypeError):
+        return False
 
 
 def build_seed_queries(
@@ -69,8 +81,8 @@ def build_seed_queries(
 
 def make_autocomplete_cache_key(
     query: str,
-    gl: str = config.AUTOCOMPLETE_GL,
-    hl: str = config.AUTOCOMPLETE_HL,
+    gl: str = config.DEFAULT_COUNTRY,
+    hl: str = config.DEFAULT_LANGUAGE,
 ) -> dict[str, str]:
     """Create locale-aware cache key for Google Autocomplete requests."""
     return {"q": query, "gl": gl.lower(), "hl": hl.lower()}
@@ -94,10 +106,10 @@ def parse_autocomplete_xml(xml_text: str) -> list[str]:
 
 
 def _decode_cached_autocomplete(cached: Any) -> list[str] | None:
-    if isinstance(cached, str):
-        return parse_autocomplete_xml(cached)
-    if isinstance(cached, dict) and isinstance(cached.get("xml"), str):
-        return parse_autocomplete_xml(cached["xml"])
+    xml = cached.get("xml") if isinstance(cached, dict) else cached
+    if isinstance(xml, str):
+        # A cached block page is a miss, not "no suggestions".
+        return parse_autocomplete_xml(xml) if is_autocomplete_xml(xml) else None
     if isinstance(cached, list):
         return [str(item).strip().lower() for item in cached if str(item).strip()]
     return None
@@ -106,8 +118,8 @@ def _decode_cached_autocomplete(cached: Any) -> list[str] | None:
 def get_cached_autocomplete(
     query: str,
     cache: DiskCache,
-    gl: str = config.AUTOCOMPLETE_GL,
-    hl: str = config.AUTOCOMPLETE_HL,
+    gl: str = config.DEFAULT_COUNTRY,
+    hl: str = config.DEFAULT_LANGUAGE,
 ) -> list[str] | None:
     """Lookup Autocomplete cache by `(q, gl, hl)` with legacy US/en bare-string fallback."""
     structured = make_autocomplete_cache_key(query, gl=gl, hl=hl)
@@ -126,8 +138,8 @@ def fetch_autocomplete_suggestions(
     cache: DiskCache,
     session: requests.Session | None = None,
     delay_sec: float = config.AUTOCOMPLETE_DELAY_SEC,
-    gl: str = config.AUTOCOMPLETE_GL,
-    hl: str = config.AUTOCOMPLETE_HL,
+    gl: str = config.DEFAULT_COUNTRY,
+    hl: str = config.DEFAULT_LANGUAGE,
 ) -> tuple[list[str], bool]:
     """Fetch Google Autocomplete suggestions for `query`, using locale-aware MD5 cache."""
     cached_suggestions = get_cached_autocomplete(query, cache=cache, gl=gl, hl=hl)
@@ -148,6 +160,8 @@ def fetch_autocomplete_suggestions(
     )
     response.raise_for_status()
     xml_text = response.text
+    if not is_autocomplete_xml(xml_text):
+        raise AutocompleteResponseError("Google returned a non-suggestion page (probably rate limited)")
     suggestions = parse_autocomplete_xml(xml_text)
     cache.set(
         make_autocomplete_cache_key(query, gl=gl, hl=hl),
@@ -237,7 +251,7 @@ def build_deep_queries(
 
 
 def run_harvest(
-    output_path: Path | None = None,
+    output_path: Path,
     cache_dir: Path | None = None,
     industry: str = "all",
     deep: bool = False,
@@ -245,131 +259,98 @@ def run_harvest(
     modifiers: list[str] | None = None,
     session: requests.Session | None = None,
     delay_sec: float = config.AUTOCOMPLETE_DELAY_SEC,
-    gl: str = config.AUTOCOMPLETE_GL,
-    hl: str = config.AUTOCOMPLETE_HL,
+    gl: str = config.DEFAULT_COUNTRY,
+    hl: str = config.DEFAULT_LANGUAGE,
 ) -> dict[str, Any]:
-    """Run Stage 1 harvesting, reporting seeds that returned nothing and honoring locale."""
-    out_file = Path(output_path or config.RAW_KEYWORDS_PATH)
+    """Harvest keywords, tolerating failed queries and never dropping earlier discoveries."""
     cache = DiskCache(Path(cache_dir or config.CACHE_DIR), namespace="autocomplete")
     seed_queries = build_seed_queries(industry=industry, seeds=seeds, modifiers=modifiers)
-
     http = session or requests.Session()
+
     dedup: dict[str, dict[str, Any]] = {}
     blocked_seen: set[str] = set()
     seed_top_hits: dict[tuple[str, str], list[str]] = defaultdict(list)
-    executed_queries: set[tuple[str, str]] = set()
-    raw_hits_per_seed: dict[tuple[str, str], int] = defaultdict(int)
-    kept_hits_per_seed: dict[tuple[str, str], int] = defaultdict(int)
-    ordered_seeds: list[tuple[str, str]] = []
-    seen_seed_keys: set[tuple[str, str]] = set()
-    cache_hits = 0
-    network_calls = 0
+    raw_hits: dict[tuple[str, str], int] = defaultdict(int)
+    kept_hits: dict[tuple[str, str], int] = defaultdict(int)
+    failed_queries: list[str] = []
+    failed_seeds: set[tuple[str, str]] = set()
+    counts = {"cache_hits": 0, "network_calls": 0}
+    consecutive_failures = 0
 
-    for item in seed_queries:
-        query = item["query"]
-        skey = (item["industry"], item["seed"])
-        if skey not in seen_seed_keys:
-            seen_seed_keys.add(skey)
-            ordered_seeds.append(skey)
-        executed_queries.add((item["industry"], query))
-        suggestions, from_cache = fetch_autocomplete_suggestions(
-            query=query,
-            cache=cache,
-            session=http,
-            delay_sec=delay_sec,
-            gl=gl,
-            hl=hl,
-        )
-        if from_cache:
-            cache_hits += 1
-        else:
-            network_calls += 1
-
-        _record_suggestions(
-            suggestions=suggestions,
-            item=item,
-            dedup=dedup,
-            blocked_seen=blocked_seen,
-            seed_top_hits=seed_top_hits,
-            hop=1,
-            raw_hits_per_seed=raw_hits_per_seed,
-            kept_hits_per_seed=kept_hits_per_seed,
-        )
-
-    deep_queries_executed = 0
-    if deep:
-        deep_queries = build_deep_queries(
-            seed_top_hits=seed_top_hits,
-            executed_queries=executed_queries,
-        )
-        deep_queries_executed = len(deep_queries)
-        for item in deep_queries:
-            suggestions, from_cache = fetch_autocomplete_suggestions(
-                query=item["query"],
-                cache=cache,
-                session=http,
-                delay_sec=delay_sec,
-                gl=gl,
-                hl=hl,
-            )
-            if from_cache:
-                cache_hits += 1
-            else:
-                network_calls += 1
+    def _run(items: list[dict[str, str]], hop: int) -> bool:
+        """Run queries; return False once Google looks unreachable."""
+        nonlocal consecutive_failures
+        for item in items:
+            try:
+                suggestions, from_cache = fetch_autocomplete_suggestions(
+                    query=item["query"], cache=cache, session=http, delay_sec=delay_sec, gl=gl, hl=hl
+                )
+            except (requests.RequestException, AutocompleteResponseError) as exc:
+                failed_queries.append(item["query"])
+                failed_seeds.add((item["industry"], item["seed"]))
+                consecutive_failures += 1
+                print(f"  [Harvest] '{item['query']}' failed: {exc}", flush=True)
+                if consecutive_failures >= config.AUTOCOMPLETE_MAX_CONSECUTIVE_FAILURES:
+                    return False
+                continue
+            if not from_cache:
+                consecutive_failures = 0
+            counts["cache_hits" if from_cache else "network_calls"] += 1
             _record_suggestions(
                 suggestions=suggestions,
                 item=item,
                 dedup=dedup,
                 blocked_seen=blocked_seen,
                 seed_top_hits=seed_top_hits,
-                hop=2,
-                raw_hits_per_seed=raw_hits_per_seed,
-                kept_hits_per_seed=kept_hits_per_seed,
+                hop=hop,
+                raw_hits_per_seed=raw_hits,
+                kept_hits_per_seed=kept_hits,
             )
+        return True
 
+    completed = _run(seed_queries, hop=1)
+    deep_queries: list[dict[str, str]] = []
+    if deep and completed:
+        executed = {(q["industry"], q["query"]) for q in seed_queries}
+        deep_queries = build_deep_queries(seed_top_hits=seed_top_hits, executed_queries=executed)
+        completed = _run(deep_queries, hop=2)
+
+    seed_keys = list(dict.fromkeys((q["industry"], q["seed"]) for q in seed_queries))
     empty_seeds = [
         {
-            "industry": ind_key,
-            "seed": seed_val,
-            "raw_suggestions": raw_hits_per_seed[(ind_key, seed_val)],
-            "kept_keywords": kept_hits_per_seed[(ind_key, seed_val)],
-            "reason": "no_suggestions" if raw_hits_per_seed[(ind_key, seed_val)] == 0 else "all_filtered",
+            "industry": ind,
+            "seed": seed,
+            "reason": (
+                "request_failed"
+                if (ind, seed) in failed_seeds
+                else "no_suggestions" if raw_hits[(ind, seed)] == 0 else "all_filtered"
+            ),
         }
-        for ind_key, seed_val in ordered_seeds
-        if kept_hits_per_seed[(ind_key, seed_val)] == 0
+        for ind, seed in seed_keys
+        if kept_hits[(ind, seed)] == 0
     ]
 
-    new_keywords = list(dedup.values())
-    merged_keywords = merge_industry_records(
-        out_file,
+    merged = upsert_records(
+        output_path,
         list_key="keywords",
-        new_records=new_keywords,
-        industry=industry,
+        new_records=list(dedup.values()),
         expected_schema_version=config.DATA_SCHEMA_VERSION,
     )
-    keywords = sorted(merged_keywords, key=lambda row: (str(row.get("industry") or "general"), row["keyword"]))
-    by_industry: dict[str, int] = defaultdict(int)
-    for row in keywords:
-        by_industry[str(row.get("industry") or "general")] += 1
-
+    keywords = sorted(merged, key=lambda r: (str(r.get("industry") or "general"), r["keyword"]))
     payload: dict[str, Any] = {
         "schema_version": config.DATA_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "industry_filter": industry,
         "gl": gl,
         "hl": hl,
-        "deep_mode": deep,
-        "total_seed_queries": len(seed_queries),
-        "deep_queries_executed": deep_queries_executed,
-        "cache_hits": cache_hits,
-        "network_calls": network_calls,
+        "partial": not completed,
+        "failed_queries": failed_queries,
+        "deep_queries_executed": len(deep_queries),
+        **counts,
         "junk_filtered_count": len(blocked_seen),
-        "empty_seed_count": len(empty_seeds),
         "empty_seeds": empty_seeds,
+        "found_this_run": len(dedup),
         "total_unique_keywords": len(keywords),
-        "industries_summary": dict(sorted(by_industry.items())),
         "keywords": keywords,
     }
-
-    atomic_write_json(out_file, payload)
+    atomic_write_json(output_path, payload)
     return payload

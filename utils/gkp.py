@@ -1,17 +1,17 @@
-"""Google Keyword Planner CSV/TSV export importer for measured monthly searches and CPC."""
+"""Google Keyword Planner export importer: search volume ranges, CPC, and year-on-year change."""
 
 from __future__ import annotations
 
 import csv
 import io
-import json
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import config
-from utils.storage import atomic_write_json
+from utils.storage import atomic_write_json, load_json
 
 _MULTIPLIERS: dict[str, float] = {
     "k": 1_000.0,
@@ -35,7 +35,11 @@ _CPC_HEADERS = {"cpc", "avg. cpc", "avg cpc"}
 _CPC_LOW_HEADERS = {"top of page bid (low range)", "low top of page bid", "cpc_low"}
 _CPC_HIGH_HEADERS = {"top of page bid (high range)", "high top of page bid", "cpc_high"}
 _CURRENCY_HEADERS = {"currency"}
-_COMP_HEADERS = {"competition", "competition (indexed value)"}
+_COMP_LABEL_HEADERS = {"competition"}
+_COMP_INDEX_HEADERS = {"competition (indexed value)"}
+_YOY_HEADERS = {"yoy change"}
+_THREE_MONTH_HEADERS = {"three month change"}
+_FORBIDDEN_CHARS_RE = re.compile(r"[^\w\s.'&+#/-]")
 _FREE_TIER_BUCKET_BOUNDS: dict[int, tuple[int, int]] = {
     5: (0, 10),
     50: (10, 100),
@@ -45,6 +49,26 @@ _FREE_TIER_BUCKET_BOUNDS: dict[int, tuple[int, int]] = {
     500_000: (100_000, 1_000_000),
     5_000_000: (1_000_000, 10_000_000),
 }
+
+
+def normalize_gkp_keyword(keyword: str) -> str:
+    """Normalize to the form Keyword Planner accepts and echoes back."""
+    return " ".join(_FORBIDDEN_CHARS_RE.sub(" ", str(keyword).lower()).split())
+
+
+def likely_volume(low: int, high: int) -> int:
+    """Geometric mean: the sensible middle of a 10x-wide range (100-1,000 -> 316)."""
+    return int(round(math.sqrt(max(1, low) * max(1, high))))
+
+
+def parse_percent_change(raw: Any) -> float | None:
+    """Parse `-90%` into -90.0. Returns None for blank or infinite changes."""
+    text = str(raw or "").strip().replace(",", "").rstrip("%")
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
 
 
 def _decode_text_file(path: Path) -> str:
@@ -73,7 +97,7 @@ def parse_monthly_searches(
 ) -> tuple[int | None, int | None, int | None, bool]:
     """Parse exact counts (`1200`) or GKP ranges (`1K - 10K`, `< 10`).
 
-    Returns `(midpoint_or_exact, range_min, range_max, is_range)`.
+    Returns `(likely_or_exact, range_min, range_max, is_range)`.
     """
     if raw is None:
         return None, None, None, False
@@ -86,7 +110,7 @@ def parse_monthly_searches(
         if hi is None:
             return None, None, None, False
         hi_int = int(round(hi))
-        return max(0, hi_int // 2), 0, hi_int, True
+        return likely_volume(0, hi_int), 0, hi_int, True
 
     parts = _RANGE_SEP_RE.split(text)
     if len(parts) == 2 and parts[0] and parts[1]:
@@ -95,8 +119,7 @@ def parse_monthly_searches(
         if lo is not None and hi is not None:
             lo_int = int(round(min(lo, hi)))
             hi_int = int(round(max(lo, hi)))
-            mid = int(round((lo_int + hi_int) / 2.0))
-            return mid, lo_int, hi_int, True
+            return likely_volume(lo_int, hi_int), lo_int, hi_int, True
 
     exact = _parse_shorthand_number(text)
     if exact is not None:
@@ -169,7 +192,10 @@ def parse_gkp_csv(csv_path: Path) -> dict[str, dict[str, Any]]:
     low_col = _pick_col(_CPC_LOW_HEADERS)
     high_col = _pick_col(_CPC_HIGH_HEADERS)
     curr_col = _pick_col(_CURRENCY_HEADERS)
-    comp_col = _pick_col(_COMP_HEADERS)
+    comp_col = _pick_col(_COMP_LABEL_HEADERS)
+    comp_idx_col = _pick_col(_COMP_INDEX_HEADERS)
+    yoy_col = _pick_col(_YOY_HEADERS)
+    three_month_col = _pick_col(_THREE_MONTH_HEADERS)
     month_cols = [
         col for col in reader.fieldnames if col is not None and col.strip().lower().startswith("searches:")
     ]
@@ -179,7 +205,7 @@ def parse_gkp_csv(csv_path: Path) -> dict[str, dict[str, Any]]:
 
     parsed: dict[str, dict[str, Any]] = {}
     for row in reader:
-        raw_kw = str(row.get(kw_col) or "").strip().lower()
+        raw_kw = normalize_gkp_keyword(row.get(kw_col) or "")
         if not raw_kw:
             continue
 
@@ -197,6 +223,7 @@ def parse_gkp_csv(csv_path: Path) -> dict[str, dict[str, Any]]:
         ):
             is_range = True
             vol_min, vol_max = _FREE_TIER_BUCKET_BOUNDS[vol]
+            vol = likely_volume(vol_min, vol_max)
         direct_cpc = parse_cpc_value(row.get(cpc_col) if cpc_col else None)
         cpc_low = parse_cpc_value(row.get(low_col) if low_col else None)
         cpc_high = parse_cpc_value(row.get(high_col) if high_col else None)
@@ -226,6 +253,9 @@ def parse_gkp_csv(csv_path: Path) -> dict[str, dict[str, Any]]:
             "cpc_high": cpc_high,
             "currency": currency,
             "gkp_competition": gkp_comp,
+            "gkp_competition_index": parse_percent_change(row.get(comp_idx_col)) if comp_idx_col else None,
+            "yoy_change_pct": parse_percent_change(row.get(yoy_col)) if yoy_col else None,
+            "three_month_change_pct": parse_percent_change(row.get(three_month_col)) if three_month_col else None,
         }
         existing = parsed.get(raw_kw)
         if existing is None or (
@@ -237,51 +267,54 @@ def parse_gkp_csv(csv_path: Path) -> dict[str, dict[str, Any]]:
     return parsed
 
 
-def import_gkp_csv(
-    csv_path: Path,
-    output_path: Path | None = None,
-) -> dict[str, Any]:
-    """Import a Google Keyword Planner CSV export and persist it as normalized JSON."""
-    out_file = Path(output_path or config.GKP_IMPORTED_PATH)
-    keywords = parse_gkp_csv(Path(csv_path))
+def _collect_exports(source: Path) -> list[Path]:
+    """Return export files for a file or folder, oldest first so newer data wins."""
+    if source.is_dir():
+        files = [f for f in source.iterdir() if f.suffix.lower() in {".csv", ".tsv"} and f.is_file()]
+        # A folder may hold unrelated CSVs; Keyword Planner names its exports "Keyword Stats ...".
+        files = [f for f in files if f.name.lower().startswith("keyword stats")]
+        if not files:
+            raise FileNotFoundError(f"No 'Keyword Stats*.csv' exports found in {source}")
+        # The export timestamp is in the file name, so name order is date order.
+        return sorted(files, key=lambda f: f.name)
+    if not source.exists():
+        raise FileNotFoundError(f"Google Keyword Planner CSV not found: {source}")
+    return [source]
 
-    merged: dict[str, dict[str, Any]] = {}
-    if out_file.exists():
-        try:
-            prev = json.loads(out_file.read_text(encoding="utf-8"))
-            if isinstance(prev, dict) and isinstance(prev.get("keywords"), dict):
-                merged.update(prev["keywords"])
-        except (OSError, json.JSONDecodeError):
-            pass
-    merged.update(keywords)
+
+def import_gkp(source: Path, output_path: Path) -> dict[str, Any]:
+    """Import one export, or every `Keyword Stats*.csv` in a folder, into `output_path`."""
+    files = _collect_exports(Path(source))
+    merged = load_gkp_metrics(output_path)
+    before = len(merged)
+    imported: set[str] = set()
+    for file in files:
+        for keyword, entry in parse_gkp_csv(file).items():
+            imported.add(keyword)
+            previous = merged.get(keyword)
+            # Never let a blank re-export erase a known volume.
+            if previous and previous.get("monthly_searches") is not None and entry["monthly_searches"] is None:
+                continue
+            merged[keyword] = {**entry, "source_file": file.name}
 
     payload: dict[str, Any] = {
         "schema_version": config.DATA_SCHEMA_VERSION,
         "imported_at": datetime.now(timezone.utc).isoformat(),
-        "source_csv": str(csv_path),
-        "imported_count": len(keywords),
+        "files": [f.name for f in files],
+        "imported_count": len(imported),
+        "new_count": len(merged) - before,
         "total_keywords": len(merged),
         "keywords": merged,
     }
-    atomic_write_json(out_file, payload)
+    atomic_write_json(output_path, payload)
     return payload
 
 
-def load_gkp_metrics(path: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Load imported GKP JSON or directly parse a GKP CSV path; return `{}` if absent."""
-    target = Path(path or config.GKP_IMPORTED_PATH)
-    if not target.exists():
-        return {}
-    if target.suffix.lower() in {".csv", ".tsv"}:
-        return parse_gkp_csv(target)
-    try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    if isinstance(payload, dict) and isinstance(payload.get("keywords"), dict):
-        return {
-            str(k).strip().lower(): v
-            for k, v in payload["keywords"].items()
-            if isinstance(v, dict)
-        }
-    return {}
+def load_gkp_metrics(path: Path) -> dict[str, dict[str, Any]]:
+    """Load imported metrics keyed by normalized keyword (`{}` if nothing is imported)."""
+    payload = load_json(path, {})
+    return {
+        normalize_gkp_keyword(k): v
+        for k, v in (payload.get("keywords") or {}).items()
+        if isinstance(v, dict)
+    }

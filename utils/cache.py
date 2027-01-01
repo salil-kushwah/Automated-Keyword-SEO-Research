@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+from utils.storage import replace_with_retry
 
 _UNSET = object()
 
@@ -143,6 +144,6 @@ class DiskCache:
             json.dumps(record, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-        os.replace(tmp_path, path)
+        replace_with_retry(tmp_path, path)
         return path
 

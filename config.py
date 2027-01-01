@@ -1,57 +1,108 @@
-"""Central configuration for the 100% free multi-industry SEO micro-tool research pipeline."""
+"""Central configuration: paths, seeds, API settings, and every scoring assumption."""
 
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
-# Directories and artifact paths
 DATA_DIR = BASE_DIR / "data"
 CACHE_DIR = DATA_DIR / "cache"
 OUTPUT_DIR = BASE_DIR / "output"
 
-# Schema version for persisted keyword/opportunity artifacts (excludes older/unversioned rows on rerun/ranking).
+# Persisted rows with another version are ignored instead of mixed in.
 DATA_SCHEMA_VERSION = 2
 
-# Per-source disk cache max age in days (`None` disables TTL expiry).
+# Max cache age in days per namespace (`None` = never expires).
 CACHE_MAX_AGE_DAYS: dict[str, int | None] = {
     "autocomplete": 30,
-    "trends": 14,
-    "serper": None,
-    "gemini": 30,
+    "trends": 30,
+    "serper": None,  # paid credits: never refetch automatically
+    "gemini": None,  # keyed by SERP content, so it cannot go stale
+    "triage": None,
     "sitemaps": 30,
-    "blueprint": 30,
+    "fx": 7,
 }
+
+DEFAULT_COUNTRY = os.getenv("SEO_COUNTRY", "us").strip().lower() or "us"
+DEFAULT_LANGUAGE = os.getenv("SEO_LANGUAGE", "en").strip().lower() or "en"
 
 
 def get_cache_max_age_days(namespace: str) -> float | None:
-    """Return configured max cache age in days for `namespace`, or None if unrestricted."""
-    clean = namespace.strip().strip("/\\")
-    return CACHE_MAX_AGE_DAYS.get(clean)
+    """Return the configured max cache age for `namespace` (None = no expiry)."""
+    return CACHE_MAX_AGE_DAYS.get(namespace.strip().strip("/\\"))
 
-RAW_KEYWORDS_PATH = DATA_DIR / "1_raw_keywords.json"
-TREND_FILTERED_PATH = DATA_DIR / "2_trend_filtered.json"
-AUDITED_OPPORTUNITIES_PATH = DATA_DIR / "3_audited_opportunities.json"
-WAVE2_RELATED_KEYWORDS_PATH = DATA_DIR / "3b_wave2_related_keywords.json"
-SITEMAP_KEYWORDS_PATH = DATA_DIR / "3c_sitemap_keywords.json"
-WAVE2_MERGED_KEYWORDS_PATH = DATA_DIR / "3d_wave2_merged_keywords.json"
-WAVE2_TREND_FILTERED_PATH = DATA_DIR / "2_wave2_trend_filtered.json"
-WAVE2_AUDITED_OPPORTUNITIES_PATH = DATA_DIR / "3_wave2_audited_opportunities.json"
-GKP_IMPORTED_PATH = DATA_DIR / "gkp_keywords.json"
-WINNING_TOOLS_CSV_PATH = OUTPUT_DIR / "winning_tools.csv"
-SITE_BLUEPRINT_MD_PATH = OUTPUT_DIR / "site_blueprint.md"
 
-# Stage 1: Multi-industry discovery niches, per-industry Trends benchmarks,
-# and configured RPM assumptions (business heuristic per industry, NOT measured ad RPM).
+@dataclass(frozen=True)
+class Workspace:
+    """File locations for one country/language, so markets never overwrite each other."""
+
+    gl: str
+    hl: str
+    data_dir: Path
+    output_dir: Path
+
+    @property
+    def raw_keywords(self) -> Path:
+        return self.data_dir / "1_raw_keywords.json"
+
+    @property
+    def sitemap_keywords(self) -> Path:
+        return self.data_dir / "3c_sitemap_keywords.json"
+
+    @property
+    def audited(self) -> Path:
+        return self.data_dir / "3_audited_opportunities.json"
+
+    @property
+    def gkp(self) -> Path:
+        return self.data_dir / "gkp_keywords.json"
+
+    @property
+    def trends(self) -> Path:
+        return self.data_dir / "trends.json"
+
+    @property
+    def gsc(self) -> Path:
+        return self.data_dir / "gsc_queries.json"
+
+    @property
+    def gkp_batches(self) -> Path:
+        return self.output_dir / "gkp_batches"
+
+    @property
+    def csv(self) -> Path:
+        return self.output_dir / "winning_tools.csv"
+
+    @property
+    def report(self) -> Path:
+        return self.output_dir / "site_blueprint.md"
+
+
+def get_workspace(country: str | None = None, language: str | None = None) -> Workspace:
+    """Resolve locale paths. us/en keeps the original top-level folders."""
+    gl = (country or DEFAULT_COUNTRY).strip().lower() or "us"
+    hl = (language or DEFAULT_LANGUAGE).strip().lower().split("-")[0] or "en"
+    if (gl, hl) == ("us", "en"):
+        return Workspace(gl, hl, DATA_DIR, OUTPUT_DIR)
+    return Workspace(gl, hl, DATA_DIR / f"{gl}-{hl}", OUTPUT_DIR / f"{gl}-{hl}")
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+# `rpm_usd` = (low, likely, high) display-ad revenue per 1,000 pageviews.
+# These are ASSUMPTIONS, not measurements: replace them with your own ad data.
 INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
     "dev_ai": {
-        "benchmark": "regex tester",
-        "rpm_tier": "High",
+        "rpm_usd": (1.0, 3.0, 7.0),
         "seeds": [
             "llm token",
             "jwt",
@@ -64,8 +115,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
     "infra_dns": {
-        "benchmark": "dns lookup",
-        "rpm_tier": "High",
+        "rpm_usd": (2.0, 5.0, 12.0),
         "seeds": [
             "dmarc",
             "spf record",
@@ -78,8 +128,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
     "fintech_freelance": {
-        "benchmark": "paypal fee calculator",
-        "rpm_tier": "High",
+        "rpm_usd": (4.0, 10.0, 25.0),
         "seeds": [
             "stripe fee",
             "paypal fee",
@@ -92,8 +141,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
     "ecommerce_shipping": {
-        "benchmark": "paypal fee calculator",
-        "rpm_tier": "High",
+        "rpm_usd": (3.0, 7.0, 16.0),
         "seeds": [
             "etsy fee",
             "shopify profit",
@@ -106,8 +154,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
     "realestate_finance": {
-        "benchmark": "cap rate calculator",
-        "rpm_tier": "High",
+        "rpm_usd": (5.0, 13.0, 30.0),
         "seeds": [
             "cap rate",
             "dscr loan",
@@ -120,8 +167,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
     "marketing_seo": {
-        "benchmark": "utm builder",
-        "rpm_tier": "High",
+        "rpm_usd": (3.0, 7.0, 16.0),
         "seeds": [
             "utm builder",
             "ab test significance",
@@ -134,8 +180,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
     "trades_diy": {
-        "benchmark": "concrete calculator",
-        "rpm_tier": "Medium",
+        "rpm_usd": (3.0, 8.0, 18.0),
         "seeds": [
             "concrete yard",
             "tile grout",
@@ -148,8 +193,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
     "design_3dprint": {
-        "benchmark": "aspect ratio calculator",
-        "rpm_tier": "Medium",
+        "rpm_usd": (1.5, 4.0, 9.0),
         "seeds": [
             "filament cost",
             "print dpi",
@@ -162,8 +206,7 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
     "audio_video": {
-        "benchmark": "paypal fee calculator",
-        "rpm_tier": "Low",
+        "rpm_usd": (1.0, 3.0, 7.0),
         "seeds": [
             "bpm to ms",
             "delay time",
@@ -175,6 +218,41 @@ INDUSTRY_CONFIGS: dict[str, dict[str, Any]] = {
             "subtitles sync",
         ],
     },
+    "gaming_hardware": {
+        "rpm_usd": (1.0, 2.5, 6.0),
+        "seeds": [
+            "click speed",
+            "mouse dpi",
+            "mouse sensitivity",
+            "reaction time",
+            "keyboard test",
+            "controller test",
+            "monitor refresh rate",
+            "fps",
+        ],
+    },
+}
+
+# Topics keyword triage may assign besides the industries above.
+EXTRA_TOPIC_RPM_USD: dict[str, tuple[float, float, float]] = {
+    "health": (3.0, 8.0, 18.0),
+    "general": (2.0, 5.0, 12.0),
+}
+
+# Plain-language meaning of each topic, shown to Gemini during triage.
+TOPIC_DESCRIPTIONS: dict[str, str] = {
+    "dev_ai": "programming and data tools: JSON, YAML, SQL, JWT, base64, regex, cron, diff, LLM tokens",
+    "infra_dns": "domains, DNS, email authentication, SSL, redirects, servers, networks",
+    "fintech_freelance": "payment processor fees, freelancing, invoices, taxes, time tracking",
+    "ecommerce_shipping": "online selling fees and profit, parcels, freight, boxes, SKUs",
+    "realestate_finance": "property, mortgages, loans, interest rates, business finance ratios",
+    "marketing_seo": "SEO, meta tags, schema markup, UTM links, ads, A/B tests",
+    "trades_diy": "building, wood, wiring, heating, solar, batteries, paint, farming, home projects",
+    "design_3dprint": "CSS units, pixels, colours, contrast, images, print sizes, 3D printing",
+    "audio_video": "music production, audio, video, subtitles, podcasts",
+    "gaming_hardware": "games, mouse, keyboard, controller, monitor, click and reaction tests",
+    "health": "bodies, medicine, pets' health, fitness",
+    "general": "none of the above",
 }
 
 INTENT_MODIFIERS: list[str] = [
@@ -186,7 +264,6 @@ INTENT_MODIFIERS: list[str] = [
     "bulk",
     "online free",
 ]
-
 DEEP_PLATFORM_MODIFIERS: list[str] = [
     "for shopify",
     "for wordpress",
@@ -198,273 +275,190 @@ DEEP_PLATFORM_MODIFIERS: list[str] = [
 ]
 DEEP_TOP_SEEDS_LIMIT = 3
 
-PRE_SERP_BLOCKLIST_PATTERNS: list[str] = [
-    "review",
-    "reviews",
+# Always junk.
+HARD_BLOCKLIST: list[str] = [
+    "reddit",
     "login",
     "sign in",
-    "pricing",
     "not working",
     "not uploading",
-    "error",
-    "fix",
-    "meaning",
     "what is",
-    "definition",
+    "meaning",
     "tutorial",
-    "course",
-    "reddit",
+    "reviews",
+    "jobs",
     "download app",
     "apk",
     "crack",
-    "jobs",
+]
+# Junk unless the keyword also names a tool ("pricing calculator" is fine).
+SOFT_BLOCKLIST: list[str] = [
+    "review",
+    "pricing",
+    "error",
+    "fix",
+    "definition",
+    "course",
     "salary",
 ]
 
 AUTOCOMPLETE_URL = "https://google.com/complete/search"
-DEFAULT_COUNTRY = os.getenv("SEO_COUNTRY", "us").strip().lower() or "us"
-DEFAULT_LANGUAGE = os.getenv("SEO_LANGUAGE", "en").strip().lower() or "en"
-AUTOCOMPLETE_GL = DEFAULT_COUNTRY
-AUTOCOMPLETE_HL = DEFAULT_LANGUAGE
 AUTOCOMPLETE_TIMEOUT_SEC = 10
 AUTOCOMPLETE_DELAY_SEC = 0.5
+AUTOCOMPLETE_MAX_CONSECUTIVE_FAILURES = 5
 
-# Stage 2: Google Trends demand & 52w-vs-52w trend filtering
-TRENDS_TIMEFRAME = "today 5-y"
-TRENDS_GEO = DEFAULT_COUNTRY.upper()
-TRENDS_HL = (
-    DEFAULT_LANGUAGE
-    if "-" in DEFAULT_LANGUAGE
-    else f"{DEFAULT_LANGUAGE}-{DEFAULT_COUNTRY.upper()}"
-)
-TRENDS_TZ = 360
-TRENDS_BATCH_SIZE = 4
-DEFAULT_TRENDS_BENCHMARK = "regex tester"
-TRENDS_GLOBAL_ANCHOR = "regex tester"
-TRENDS_MIN_RELIABLE_ANCHOR_AVG = 10.0
-TRENDS_MIN_RELIABLE_BENCHMARK_AVG = 10.0
-TRENDS_ANCHOR_BRIDGE_TERMS: list[str] = [
-    "paypal fee calculator",
-    "json formatter",
-    "percentage calculator",
-    "loan calculator",
-]
-TRENDS_DELAY_SEC = 2.0
-TRENDS_MAX_RETRIES = 4
-TRENDS_BACKOFF_BASE_SEC = 4.0
-MIN_AVG_INTEREST = 0.01
-MIN_BUILD_INTEREST = 5.0
-MIN_BUILD_MONTHLY_SEARCHES = 100
-TRENDS_RESCUE_PASSES = 1
-TRENDS_MASKED_SIBLING_PEAK = 75.0
-TREND_RECENT_WEEKS = 52
-TREND_PREV_WEEKS = 52
-TREND_MIN_NONZERO_WEEKS = 26
-TREND_SLOPE_CHANGE_THRESHOLD = 0.20
+# ---------------------------------------------------------------------------
+# Volume (Google Keyword Planner)
+# ---------------------------------------------------------------------------
 
-# Stage 3: Serper.dev + Gemini SERP audit
+GKP_BATCH_SIZE = 1000
+GKP_MAX_WORDS = 10
+GKP_MAX_CHARS = 80
+MIN_MONTHLY_SEARCHES = 100
+
+# ---------------------------------------------------------------------------
+# SERP audit
+# ---------------------------------------------------------------------------
+
 SERPER_URL = "https://google.serper.dev/search"
-SERPER_GL = DEFAULT_COUNTRY
-SERPER_HL = DEFAULT_LANGUAGE
 SERPER_NUM_RESULTS = 10
 SERPER_TIMEOUT_SEC = 15
-MAX_SERP_CANDIDATES_PER_INDUSTRY = 25
+SERPER_MAX_RETRIES = 3
+DEFAULT_SERP_BUDGET = 100  # max NEW keywords (= paid Serper credits) per run
 SERP_DOMINANT_ROOT_THRESHOLD = 3
-# Use gemini-3.5-flash-lite with automatic daily-quota fallback.
+AUDIT_MAX_CONSECUTIVE_FAILURES = 3
+TRIAGE_BATCH_SIZE = 60
+
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODELS: list[str] = ["gemini-3.1-flash-lite", "gemini-3.5-flash"]
 GEMINI_DELAY_SEC = 4.0
 
-MIN_BUILD_COMPETITION_SCORE = 3.5
+# ---------------------------------------------------------------------------
+# Difficulty (0 = open field, 100 = locked up)
+# ---------------------------------------------------------------------------
 
-# Deterministic competition scoring weights by SERP result category (Item 3 & 12)
-CATEGORY_WEAKNESS_WEIGHTS: dict[str, float] = {
-    "forum": 10.0,
-    "article": 7.5,
-    "other": 6.0,
-    "app_store": 5.5,
-    "small_site_tool": 5.0,
-    "official_page": 2.5,
+TRANCO_URL = "https://tranco-list.eu/top-1m.csv.zip"
+TRANCO_MAX_AGE_DAYS = 30
+UNLISTED_DOMAIN_STRENGTH = 8.0
+WEAK_SITE_MIN_RANK = 200_000  # worse than this (or unlisted) = a site you can compete with
+POSITION_WEIGHTS: tuple[float, ...] = (0.28, 0.15, 0.11, 0.08, 0.07, 0.05, 0.04, 0.03, 0.03, 0.02)
+# How well each page type satisfies someone looking for a tool.
+CATEGORY_FIT: dict[str, float] = {
     "big_site_tool": 1.0,
+    "small_site_tool": 1.0,
+    "official_page": 0.85,
+    "article": 0.6,
+    "app_store": 0.5,
+    "other": 0.4,
+    "forum": 0.35,
 }
+AUTHORITY_WEIGHT = 0.75
+SATURATION_WEIGHT = 0.25
+MAX_BUILD_DIFFICULTY = 55.0
 
-# Major incumbent calculator, utility, dev-doc, and corporate authority domains.
-BIG_TOOL_DOMAINS: set[str] = {
-    "omnicalculator.com",
-    "calculatorsoup.com",
-    "calculator.net",
-    "rapidtables.com",
-    "convertunits.com",
-    "unitconverters.net",
-    "inchcalculator.com",
-    "desmos.com",
-    "wolframalpha.com",
-    "timeanddate.com",
-    "canva.com",
-    "adobe.com",
-    "ilovepdf.com",
-    "smallpdf.com",
-    "w3schools.com",
-    "developer.mozilla.org",
-    "mozilla.org",
-    "geeksforgeeks.org",
-    "learn.microsoft.com",
-    "microsoft.com",
-    "apple.com",
-    "openai.com",
-    "anthropic.com",
-    "github.com",
-    "wikipedia.org",
-    "developers.google.com",
-    "google.com",
-    "regex101.com",
-    "regexr.com",
-    "jsonlint.com",
-    "jwt.io",
-    "mxtoolbox.com",
-    "dnschecker.org",
-    "whatsmydns.net",
-    "ssllabs.com",
-    "crontab.guru",
-    "easydmarc.com",
-    "dmarcian.com",
-    "powerdmarc.com",
-    "freeformatter.com",
-    "cloudflare.com",
-    "stripe.com",
-    "paypal.com",
-    "shopify.com",
-    "wise.com",
-    "etsy.com",
-    "ebay.com",
-    "amazon.com",
-    "nerdwallet.com",
-    "bankrate.com",
-    "smartasset.com",
-    "zillow.com",
-    "nytimes.com",
-    "forbes.com",
-    "wsj.com",
-    "bloomberg.com",
-    "cnbc.com",
-    "investopedia.com",
-    "irs.gov",
-    "hrblock.com",
-    "usps.com",
-    "fedex.com",
-    "ups.com",
-    "hubspot.com",
-    "semrush.com",
-    "ahrefs.com",
-    "moz.com",
-    "mailchimp.com",
-    "zapier.com",
-    "homedepot.com",
-    "lowes.com",
-    "webaim.org",
-    "w3.org",
-    "oracle.com",
-    "salesforce.com",
-}
-
-AUTHORITY_TLD_SUFFIXES: tuple[str, ...] = (
-    ".gov",
-    ".mil",
-    ".edu",
-    ".gov.uk",
-    ".ac.uk",
+# Free hosting: each subdomain is its own small site, not part of the host's authority.
+SHARED_HOSTING_SUFFIXES: tuple[str, ...] = (
+    "github.io",
+    "gitlab.io",
+    "vercel.app",
+    "netlify.app",
+    "pages.dev",
+    "workers.dev",
+    "web.app",
+    "firebaseapp.com",
+    "herokuapp.com",
+    "onrender.com",
+    "surge.sh",
+    "blogspot.com",
+    "wordpress.com",
+    "wixsite.com",
+    "weebly.com",
+    "streamlit.app",
+    "replit.app",
 )
 
-MAJOR_PLATFORM_DOMAINS: set[str] = {
-    "reddit.com",
-    "quora.com",
-    "stackoverflow.com",
-    "stackexchange.com",
-    "superuser.com",
-    "serverfault.com",
-    "askubuntu.com",
-    "medium.com",
-    "youtube.com",
-    "linkedin.com",
-    "facebook.com",
-    "x.com",
-    "twitter.com",
-    "tiktok.com",
-    "pinterest.com",
-    "capterra.com",
-    "g2.com",
+# ---------------------------------------------------------------------------
+# Revenue estimate (all assumptions)
+# ---------------------------------------------------------------------------
+
+# (difficulty, likely share of searches that click your page once it has settled).
+CLICK_SHARE_CURVE: tuple[tuple[float, float], ...] = (
+    (0.0, 0.15),
+    (25.0, 0.10),
+    (40.0, 0.05),
+    (55.0, 0.025),
+    (70.0, 0.008),
+    (100.0, 0.001),
+)
+CLICK_SHARE_LOW_FACTOR = 0.25
+CLICK_SHARE_HIGH_FACTOR = 2.5
+CLICK_SHARE_MAX = 0.30
+GOOGLE_NATIVE_TOOL_FACTOR = 0.3
+GOOGLE_WIDGET_RISK_FACTOR = 0.6
+TREND_FACTORS: dict[str, float] = {
+    "growing": 1.15,
+    "stable": 1.0,
+    "unknown": 1.0,
+    "conflicting": 0.9,
+    "declining": 0.7,
 }
+# (minimum CPC in USD, RPM multiplier), highest first.
+CPC_RPM_FACTORS: tuple[tuple[float, float], ...] = ((10.0, 1.35), (3.0, 1.2), (0.5, 1.0), (0.0, 0.8))
+SCORE_100_REVENUE_USD = 50.0  # likely monthly revenue that earns a score of 100
 
-CATEGORY_WEAKNESS_WEIGHTS_BY_TIER: dict[str, dict[str, float]] = {
-    "indie": CATEGORY_WEAKNESS_WEIGHTS,
-    "major_platform": {
-        "forum": 6.5,
-        "article": 5.0,
-        "other": 4.5,
-        "app_store": 5.0,
-        "small_site_tool": 3.5,
-        "official_page": 2.0,
-        "big_site_tool": 1.0,
-    },
-    "authority": {
-        "forum": 5.0,
-        "article": 2.5,
-        "other": 2.5,
-        "app_store": 4.0,
-        "small_site_tool": 1.0,
-        "official_page": 1.5,
-        "big_site_tool": 1.0,
-    },
-}
+# Searches Google answers with its own built-in tool.
+GOOGLE_NATIVE_TOOL_PATTERNS: tuple[str, ...] = (
+    r"^(?:online |free |simple |basic )?calculator(?: online| free)?$",
+    r"^(?:simple |free )?mortgage calculator$",
+    r"^(?:percentage|percent|tip|scientific) calculator$",
+    r"^(?:online )?(?:timer|stopwatch|metronome|color picker|colour picker|speed test|internet speed test)$",
+    r"^(?:coin flip|flip a coin|dice roller|roll a dice?|random number generator|spinner|bubble level|guitar tuner)$",
+    r"^(?:{langs}) to (?:{langs})(?: translator| translation)?$".format(
+        langs="english|spanish|french|german|dutch|russian|japanese|korean|italian|polish|portuguese|chinese|"
+        "mandarin|arabic|hindi|turkish|ukrainian|swedish|greek|latin|vietnamese|thai|indonesian"
+    ),
+    r"^(?:currency|unit|temperature|length|weight) converter$",
+    r"^(?:inches|inch|cm|mm|feet|ft|meters?|metres?|miles|km|yards|kg|lbs?|pounds|ounces|oz|grams?|liters?|litres?|"
+    r"gallons|ml|cups|celsius|fahrenheit|mph|kph|acres|hectares|mb|gb|tb|kb)"
+    r" to (?:inches|inch|cm|mm|feet|ft|meters?|metres?|miles|km|yards|kg|lbs?|pounds|ounces|oz|grams?|liters?|litres?|"
+    r"gallons|ml|cups|celsius|fahrenheit|mph|kph|acres|hectares|mb|gb|tb|kb)(?: converter| calculator)?$",
+)
 
+# ---------------------------------------------------------------------------
+# Trends (direction and seasonality only)
+# ---------------------------------------------------------------------------
 
-def _clean_domain(domain: str) -> str:
-    clean = domain.strip().lower().split(":")[0]
-    return clean[4:] if clean.startswith("www.") else clean
+TRENDS_TIMEFRAME = "today 5-y"
+TRENDS_TZ = 360
+TRENDS_DELAY_SEC = 3.0
+TRENDS_MAX_RETRIES = 2
+TRENDS_BACKOFF_BASE_SEC = 15.0
+TRENDS_MAX_PER_RUN = 40
+TREND_MIN_NONZERO_WEEKS = 26
+TREND_CHANGE_THRESHOLD = 0.20
 
+# ---------------------------------------------------------------------------
+# Search Console feedback
+# ---------------------------------------------------------------------------
 
-def _matches_domain_set(clean_domain: str, domain_set: set[str]) -> bool:
-    if not clean_domain:
-        return False
-    return any(clean_domain == d or clean_domain.endswith(f".{d}") for d in domain_set)
+GSC_MIN_IMPRESSIONS = 50
+GSC_MIN_KEYWORDS_FOR_CALIBRATION = 10
+GSC_CALIBRATION_BOUNDS = (0.25, 4.0)
 
+FALLBACK_FX_TO_USD: dict[str, float] = {"INR": 0.0107, "EUR": 1.1, "GBP": 1.3, "CAD": 0.72, "AUD": 0.66}
+FX_URL = "https://api.frankfurter.dev/v1/latest"
 
-def is_big_tool_domain(domain: str) -> bool:
-    """Return True if `domain` belongs to `BIG_TOOL_DOMAINS` or an authority gov/edu TLD."""
-    clean = _clean_domain(domain)
-    if not clean:
-        return False
-    if any(clean.endswith(suffix) for suffix in AUTHORITY_TLD_SUFFIXES):
-        return True
-    return _matches_domain_set(clean, BIG_TOOL_DOMAINS)
+# ---------------------------------------------------------------------------
+# Sitemap mining
+# ---------------------------------------------------------------------------
 
-
-def get_domain_strength_tier(domain: str) -> str:
-    """Classify domain strength into `'authority'`, `'major_platform'`, or `'indie'`."""
-    clean = _clean_domain(domain)
-    if not clean:
-        return "indie"
-    if is_big_tool_domain(clean):
-        return "authority"
-    if _matches_domain_set(clean, MAJOR_PLATFORM_DOMAINS):
-        return "major_platform"
-    return "indie"
-
-
-def get_category_weakness_score(category: str, domain: str = "") -> float:
-    """Return competition weakness score adjusted for both result category and domain strength."""
-    tier = get_domain_strength_tier(domain)
-    tier_weights = CATEGORY_WEAKNESS_WEIGHTS_BY_TIER.get(tier, CATEGORY_WEAKNESS_WEIGHTS)
-    default_score = CATEGORY_WEAKNESS_WEIGHTS.get(category, 5.0)
-    return float(tier_weights.get(category, default_score))
-
-# Stage 3b: Competitor sitemap miner
 MAX_SITEMAP_DOMAINS = 25
-MAX_CHILD_SITEMAPS = 2
-MAX_SITEMAP_KEYWORDS = 500
-MAX_KEYWORDS_PER_DOMAIN = 25
+MAX_CHILD_SITEMAPS = 3
+MAX_SITEMAP_KEYWORDS = 1000
+MAX_KEYWORDS_PER_DOMAIN = 60
 SITEMAP_TIMEOUT_SEC = 8
 SITEMAP_DELAY_SEC = 0.5
+SITEMAP_MIN_DOMAIN_RANK = 10_000  # skip bigger sites: their sitemaps are mostly off-topic
 SITEMAP_SKIP_SUBDOMAIN_PREFIXES: tuple[str, ...] = (
     "help.",
     "support.",
@@ -479,45 +473,6 @@ SITEMAP_SKIP_SUBDOMAIN_PREFIXES: tuple[str, ...] = (
     "learn.",
     "apps.",
 )
-SITEMAP_SKIP_DOMAINS: set[str] = {
-    "google.com",
-    "youtube.com",
-    "reddit.com",
-    "github.com",
-    "microsoft.com",
-    "apple.com",
-    "adobe.com",
-    "canva.com",
-    "paypal.com",
-    "stripe.com",
-    "wikipedia.org",
-    "aws.amazon.com",
-    "cloudflare.com",
-    "kinsta.com",
-    "w3schools.com",
-    "fiverr.com",
-    "upwork.com",
-    "wise.com",
-    "nytimes.com",
-    "amazon.com",
-    "homedepot.com",
-    "irs.gov",
-    "quora.com",
-    "stackexchange.com",
-    "medium.com",
-    "facebook.com",
-    "instagram.com",
-    "x.com",
-    "twitter.com",
-    "linkedin.com",
-    "tiktok.com",
-    "oracle.com",
-    "salesforce.com",
-    "mozilla.org",
-    "nerdwallet.com",
-    "hrblock.com",
-    "zoho.com",
-}
 SITEMAP_NON_TOOL_SLUGS: set[str] = {
     "about",
     "about-us",
@@ -576,122 +531,21 @@ SITEMAP_NON_TOOL_SLUGS: set[str] = {
     "tr",
 }
 
-# Stage 4: Deterministic ranking (45 competition + 45 percentile demand + 5 trend + 5 CPC value = 100 max)
-TOP_BLUEPRINT_COUNT = 30
-COMPETITION_MAX_POINTS = 45.0
-DEMAND_MAX_POINTS = 45.0
-VALUE_MAX_POINTS = 5.0
-CPC_FULL_SCORE_USD = 5.0
-TREND_POINTS: dict[str, float] = {
-    "growing": 5.0,
-    "stable": 2.5,
-    "declining": 0.0,
-    "unknown": 0.0,
-}
-
-
-def _is_usd_currency(currency: str | None) -> bool:
-    clean = (currency or "").strip().upper()
-    return clean in {"", "USD", "$", "US$"}
-
-
-def compute_cpc_value_points(
-    cpc: float | None,
-    currency: str | None = "USD",
-    fx_to_usd: float | None = None,
-) -> float:
-    """Return 0..VALUE_MAX_POINTS from real USD (or FX-converted) CPC, or 0.0 otherwise."""
-    if cpc is None:
-        return 0.0
-    try:
-        val = float(cpc)
-    except (TypeError, ValueError):
-        return 0.0
-    if val != val or val <= 0:  # NaN or <= 0
-        return 0.0
-    if _is_usd_currency(currency):
-        usd_val = val
-    elif fx_to_usd is not None and fx_to_usd > 0:
-        usd_val = val * float(fx_to_usd)
-    else:
-        return 0.0
-    return round(min(VALUE_MAX_POINTS, (usd_val / CPC_FULL_SCORE_USD) * VALUE_MAX_POINTS), 2)
-
-
-def classify_cpc_value_tier(
-    cpc: float | None,
-    currency: str | None = "USD",
-    fx_to_usd: float | None = None,
-) -> str:
-    """Return CPC-derived value label with accurate currency or `'assumed'` when absent."""
-    if cpc is None:
-        return "assumed"
-    try:
-        val = float(cpc)
-    except (TypeError, ValueError):
-        return "assumed"
-    if val != val or val < 0:
-        return "assumed"
-    curr = (currency or "").strip().upper()
-    if _is_usd_currency(curr):
-        if val >= 3.0:
-            return f"CPC ${val:.2f} (High)"
-        if val >= 1.0:
-            return f"CPC ${val:.2f} (Medium)"
-        return f"CPC ${val:.2f} (Low)"
-    if fx_to_usd is not None and fx_to_usd > 0:
-        usd_val = val * float(fx_to_usd)
-        if usd_val >= 3.0:
-            tier = "High"
-        elif usd_val >= 1.0:
-            tier = "Medium"
-        else:
-            tier = "Low"
-        return f"CPC {val:.2f} {curr} (~${usd_val:.2f} USD, {tier})"
-    return f"CPC {val:.2f} {curr} (unconverted)"
-
-
-def resolve_locale(
-    country: str | None = None,
-    language: str | None = None,
-) -> dict[str, str]:
-    """Resolve country (`gl`) and language (`hl`) codes across Autocomplete, Trends, and Serper."""
-    gl = (country if country is not None else DEFAULT_COUNTRY).strip().lower() or "us"
-    hl_raw = (language if language is not None else DEFAULT_LANGUAGE).strip().lower() or "en"
-    hl = hl_raw.split("-")[0]
-    trends_geo = gl.upper()
-    trends_hl = hl_raw if "-" in hl_raw else f"{hl}-{trends_geo}"
-    return {
-        "gl": gl,
-        "hl": hl,
-        "trends_geo": trends_geo,
-        "trends_hl": trends_hl,
-    }
-
 
 def get_selected_industries(industry: str = "all") -> list[str]:
-    """Return industry keys matching `--industry` (`all` or a specific key)."""
+    """Return industry keys matching `--industry`."""
     if industry == "all":
-        return list(INDUSTRY_CONFIGS.keys())
+        return list(INDUSTRY_CONFIGS)
     if industry not in INDUSTRY_CONFIGS:
-        raise ValueError(
-            f"Unknown industry '{industry}'. Valid options: {', '.join(INDUSTRY_CONFIGS.keys())}"
-        )
+        raise ValueError(f"Unknown industry '{industry}'. Valid options: {', '.join(INDUSTRY_CONFIGS)}")
     return [industry]
 
 
-def get_industry_benchmark(industry: str | None) -> str:
-    """Return the Google Trends benchmark keyword for `industry`."""
-    if industry and industry in INDUSTRY_CONFIGS:
-        return str(INDUSTRY_CONFIGS[industry]["benchmark"])
-    return DEFAULT_TRENDS_BENCHMARK
-
-
-def get_industry_rpm_tier(industry: str | None) -> str:
-    """Return the configured RPM assumption tier for `industry`."""
-    if industry and industry in INDUSTRY_CONFIGS:
-        return str(INDUSTRY_CONFIGS[industry].get("rpm_tier", "Low"))
-    return "Low"
+def get_topic_rpm(topic: str | None) -> tuple[float, float, float]:
+    """Return the assumed (low, likely, high) page RPM in USD for a topic."""
+    if topic in INDUSTRY_CONFIGS:
+        return INDUSTRY_CONFIGS[topic]["rpm_usd"]
+    return EXTRA_TOPIC_RPM_USD.get(topic or "", EXTRA_TOPIC_RPM_USD["general"])
 
 
 def get_serper_api_key() -> str:
