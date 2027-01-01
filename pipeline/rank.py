@@ -137,7 +137,9 @@ def group_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             kept.append(row)
             continue
         target["variants"].append(row["keyword"])
-        if target["_volume"] and row["_volume"]:
+        # Ranking for "anagram generator" does not win the searches of a too-hard "anagram solver".
+        winnable = row["verdict"] != "TOO_HARD" or target["verdict"] == "TOO_HARD"
+        if winnable and target["_volume"] and row["_volume"]:
             low, likely, high = target["_volume"]
             # Planner often reports the same searches under each variant, so only the optimistic
             # end assumes the volumes add up.

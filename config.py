@@ -591,6 +591,12 @@ HEAD_TERM_MIN_SEARCHES = 1_000_000
 HEAD_TERM_FACTOR = 0.001
 AUDIT_MAX_TOPIC_SHARE = 0.2  # no topic may use more of one run's credits, unless nothing else is left
 AUDIT_ODDS_PRIOR = 8  # past results needed before a topic's own pass rate outweighs the average
+# Labels Gemini got wrong, corrected after reading the real results page.
+KEYWORD_CORRECTIONS: dict[str, dict[str, object]] = {
+    "map calculator": {"is_medical": True},  # mean arterial pressure
+    "live camera to camera": {"is_tool_query": False},  # video chat with strangers
+    "deck checker": {"topic": "game_helpers"},  # card game decks, not building work
+}
 AUDIT_NATIVE_FACTOR = 0.01  # Google shows its own tool, so audit these last too
 DEFAULT_SERP_BUDGET = 100  # max NEW keywords (= paid Serper credits) per run
 SERP_DOMINANT_ROOT_THRESHOLD = 3

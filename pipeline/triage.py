@@ -141,4 +141,4 @@ def triage_keywords(
     for keyword, fallback in keywords.items():
         if keyword not in result:
             result[keyword] = heuristic_triage(keyword, fallback)
-    return result
+    return {k: {**labels, **config.KEYWORD_CORRECTIONS.get(k, {})} for k, labels in result.items()}

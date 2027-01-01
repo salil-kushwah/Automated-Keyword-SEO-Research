@@ -393,3 +393,22 @@ def test_cli_imports_then_exports_batches(tmp_path: Path, workspace, capsys) -> 
 def test_cli_reports_errors_cleanly(capsys) -> None:
     assert cli.main(["--step", "volume", "--gkp", "missing.csv"]) == 1
     assert "not found" in capsys.readouterr().err
+
+
+def test_a_too_hard_variant_lends_no_volume() -> None:
+    from pipeline.rank import group_rows
+
+    def row(keyword: str, verdict: str, volume: tuple[int, int, int]) -> dict:
+        return {"keyword": keyword, "verdict": verdict, "_volume": volume, "_urls": {"a", "b", "c"}}
+
+    easy = row("anagram generator", "BUILD", (10, 30, 100))
+    hard = row("anagram solver", "TOO_HARD", (1000, 3000, 10_000))
+    also_easy = row("anagram maker", "BUILD", (10, 30, 100))
+    (grouped,) = group_rows([easy, hard, also_easy])
+    assert grouped["variants"] == ["anagram solver", "anagram maker"]
+    assert grouped["_volume"] == (10, 30, 200)
+
+
+def test_known_label_mistakes_are_corrected(monkeypatch) -> None:
+    monkeypatch.setattr(config, "KEYWORD_CORRECTIONS", {"deck checker": {"topic": "game_helpers"}})
+    assert triage_keywords({"deck checker": "trades_diy"}, gemini_api_key="")["deck checker"]["topic"] == "game_helpers"
