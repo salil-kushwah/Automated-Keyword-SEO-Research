@@ -116,14 +116,17 @@ def opportunity_score(revenue_likely: float, trend: str) -> float:
     return round(min(100.0, score), 1)
 
 
-def combine_trend(search_trend: str, yoy_change_pct: float | None) -> str:
+def combine_trend(search_trend: str, yoy_change_pct: float | None, *, is_bucketed: bool = False) -> str:
     """Merge Google Trends direction with Keyword Planner's year-on-year change.
 
-    Free accounts only report bucket moves, so 0% means "same bucket", not "stable".
+    Free accounts only report bucket moves: 0% means "same bucket", and -90% means "one bucket lower",
+    which can be a drop from 10,100 to 9,900. So a bucket move is a hint, and Trends overrides it.
     """
     if yoy_change_pct is None or abs(yoy_change_pct) < 20:
         return search_trend
     planner = "growing" if yoy_change_pct > 0 else "declining"
+    if is_bucketed:
+        return f"maybe {planner}" if search_trend == "unknown" else search_trend
     if search_trend in {"unknown", planner}:
         return planner
     return "conflicting"

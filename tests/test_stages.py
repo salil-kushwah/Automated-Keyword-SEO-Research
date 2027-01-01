@@ -166,6 +166,26 @@ def test_candidates_need_volume_and_are_never_repeated(workspace: config.Workspa
     assert [c["keyword"] for c in select_audit_candidates(workspace)] == ["a calculator", "b calculator"]
 
 
+def test_synonyms_share_one_credit_and_giants_come_last(workspace: config.Workspace) -> None:
+    _ready(workspace, {"dscr calculator": 1, "debt ratio calculator": 1, "spf checker": 1, "huge calculator": 1})
+    bids = {"monthly_searches": 5000, "cpc_low": 33.47, "cpc_high": 464.79}
+    atomic_write_json(
+        workspace.gkp,
+        {
+            "keywords": {
+                "dscr calculator": {"keyword": "dscr calculator", **bids},
+                "debt ratio calculator": {"keyword": "debt ratio calculator", **bids},
+                "spf check": {"keyword": "spf check", "monthly_searches": 300},
+                "huge calculator": {"keyword": "huge calculator", "monthly_searches": 200_000},
+            }
+        },
+    )
+    found = [c["keyword"] for c in select_audit_candidates(workspace)]
+    assert found == ["debt ratio calculator", "huge calculator", "spf checker"]
+    atomic_write_json(workspace.audited, {"opportunities": [audited_row("dscr calculator")]})
+    assert "debt ratio calculator" not in [c["keyword"] for c in select_audit_candidates(workspace)]
+
+
 def test_audit_respects_budget_then_continues_where_it_stopped(workspace: config.Workspace) -> None:
     _ready(workspace, {"a calculator": 5000, "b calculator": 500, "c calculator": 300})
     session = _session(_serper_response)

@@ -9,7 +9,7 @@ from typing import Any
 import config
 from pipeline.triage import triage_keywords
 from utils.filters import canonicalize_for_dedup, has_stale_year, has_tool_word, matches_blocklist
-from utils.gkp import load_gkp_metrics, normalize_gkp_keyword
+from utils.gkp import load_gkp_lookup, normalize_gkp_keyword
 from utils.storage import atomic_write_text, filter_compatible_records, load_json
 
 
@@ -70,10 +70,10 @@ def group_by_canonical(pool: list[dict[str, Any]]) -> dict[str, list[dict[str, A
 
 def keywords_needing_volume(workspace: config.Workspace, industry: str = "all") -> list[dict[str, Any]]:
     """Return one representative per variant group that Keyword Planner has not been asked about."""
-    gkp = load_gkp_metrics(workspace.gkp)
+    gkp = load_gkp_lookup(workspace.gkp)
     missing = []
     for members in group_by_canonical(load_keyword_pool(workspace, industry)).values():
-        if any(m["keyword"] in gkp for m in members):
+        if any(gkp.get(m["keyword"]) is not None for m in members):
             continue
         missing.append(min(members, key=lambda m: (len(m["keyword"]), m["keyword"])))
     return sorted(missing, key=lambda m: (not has_tool_word(m["keyword"]), m["industry"], m["keyword"]))

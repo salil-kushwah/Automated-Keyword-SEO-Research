@@ -13,6 +13,7 @@ from pipeline.rank import decide_verdict, run_rank
 from pipeline.triage import heuristic_triage
 from tests.conftest import audited_row, serp
 from utils.domain_rank import DomainRanks
+from pipeline.serp_audit import correct_page_types
 from utils.scoring import combine_trend, compute_difficulty, estimate_revenue, likely_click_share, opportunity_score
 from utils.storage import atomic_write_json
 
@@ -189,3 +190,22 @@ def test_search_console_replaces_assumptions(workspace, ranks) -> None:
 def test_nothing_audited_writes_nothing(workspace, ranks) -> None:
     assert run_rank(workspace, ranks=ranks)["total"] == 0
     assert not workspace.csv.exists()
+
+
+def test_bucket_moves_are_only_hints() -> None:
+    assert combine_trend("unknown", -90.0, is_bucketed=True) == "maybe declining"
+    assert combine_trend("stable", -90.0, is_bucketed=True) == "stable"
+    assert combine_trend("unknown", -90.0) == "declining"
+
+
+def test_calculators_labelled_as_articles_count_as_tools() -> None:
+    titles = {
+        "keepertax.com": "1099 Tax Calculator 2026: How Much Will I Owe?",
+        "blog.com": "How to use a 1099 tax calculator",
+        "news.com": "1099 taxes explained",
+        "www.youtube.com": "1099 Tax Calculator",
+    }
+    organic = [{"position": i, "domain": d, "title": t} for i, (d, t) in enumerate(titles.items(), 1)]
+    labels = [{"position": r["position"], "domain": r["domain"], "category": "article"} for r in organic]
+    fixed = correct_page_types("1099 tax calculator", organic, labels)
+    assert [r["category"] for r in fixed] == ["small_site_tool", "article", "article", "article"]

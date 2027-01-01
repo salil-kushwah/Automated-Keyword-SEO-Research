@@ -73,6 +73,16 @@ def has_tool_word(keyword: str) -> bool:
     return bool(_TOOL_WORD_RE.search(text) or _CONVERSION_RE.match(text))
 
 
+_GUIDE_TITLE_RE = re.compile(r"^(?:how|what|why|when|best|top|\d+ best)\b", flags=re.IGNORECASE)
+
+
+def title_names_same_tool(keyword: str, title: str) -> bool:
+    """Return True if a page title offers the tool searched for ("1099 Tax Calculator 2026: ...")."""
+    wanted = {_singularize_token(w.lower()) for w in _TOOL_WORD_RE.findall(keyword)}
+    offered = {_singularize_token(w.lower()) for w in _TOOL_WORD_RE.findall(title)}
+    return bool(wanted & offered) and not _GUIDE_TITLE_RE.match(title.strip())
+
+
 def matches_blocklist(text: str) -> bool:
     """Return True for junk keywords; soft-blocked words are allowed next to a tool word."""
     clean = (text or "").strip()

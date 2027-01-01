@@ -324,6 +324,9 @@ SERPER_URL = "https://google.serper.dev/search"
 SERPER_NUM_RESULTS = 10
 SERPER_TIMEOUT_SEC = 15
 SERPER_MAX_RETRIES = 3
+# Searches this big belong to giant sites, so they are audited last.
+HEAD_TERM_MIN_SEARCHES = 100_000
+HEAD_TERM_FACTOR = 0.01
 DEFAULT_SERP_BUDGET = 100  # max NEW keywords (= paid Serper credits) per run
 SERP_DOMINANT_ROOT_THRESHOLD = 3
 AUDIT_MAX_CONSECUTIVE_FAILURES = 3
@@ -352,6 +355,10 @@ CATEGORY_FIT: dict[str, float] = {
     "other": 0.4,
     "forum": 0.35,
 }
+# Pages here can have a tool in the title without being one (videos, code, software reviews).
+NEVER_TOOL_DOMAINS: frozenset[str] = frozenset(
+    {"youtube.com", "github.com", "facebook.com", "reddit.com", "medium.com", "capterra.com", "softwareadvice.com", "g2.com"}
+)
 AUTHORITY_WEIGHT = 0.75
 SATURATION_WEIGHT = 0.25
 MAX_BUILD_DIFFICULTY = 55.0
@@ -399,6 +406,8 @@ TREND_FACTORS: dict[str, float] = {
     "growing": 1.15,
     "stable": 1.0,
     "unknown": 1.0,
+    "maybe growing": 1.05,
+    "maybe declining": 0.9,
     "conflicting": 0.9,
     "declining": 0.7,
 }

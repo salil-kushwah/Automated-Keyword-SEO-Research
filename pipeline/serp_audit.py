@@ -17,8 +17,8 @@ import config
 from pipeline.triage import triage_keywords
 from pipeline.volume import group_by_canonical, load_audited, load_keyword_pool, volume_range
 from utils.cache import DiskCache, compute_md5
-from utils.filters import canonicalize_for_dedup, extract_root_domain, has_tool_word, is_google_native_tool
-from utils.gkp import load_gkp_metrics
+from utils.filters import canonicalize_for_dedup, extract_root_domain, has_tool_word, is_google_native_tool, title_names_same_tool
+from utils.gkp import load_gkp_lookup, normalize_gkp_keyword, same_searches_key
 from utils.llm import GeminiDailyQuotaError, default_genai_client_factory, generate_structured_json
 from utils.storage import atomic_write_json, upsert_records
 
@@ -269,6 +269,21 @@ def align_classifications(
     ]
 
 
+def correct_page_types(
+    keyword: str, organic_results: list[dict[str, Any]], classifications: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Count calculators with explanatory text as tools; Gemini often labels them articles."""
+    corrected = []
+    for result, row in zip(organic_results, classifications):
+        hosts_no_tools = extract_root_domain(row["domain"]) in config.NEVER_TOOL_DOMAINS
+        if row["category"] == "article" and not hosts_no_tools and title_names_same_tool(
+            keyword, str(result.get("title") or "")
+        ):
+            row = {**row, "category": "small_site_tool"}
+        corrected.append(row)
+    return corrected
+
+
 def classify_serp(
     keyword: str,
     serp_summary: dict[str, Any],
@@ -315,10 +330,16 @@ def find_dominant_domain(organic_results: list[dict[str, Any]]) -> str | None:
     return top[0][0] if top and top[0][1] >= config.SERP_DOMINANT_ROOT_THRESHOLD else None
 
 
+def _priority(demand: float, topic: str) -> float:
+    return demand * config.get_topic_rpm(topic)[1]
+
+
 def select_audit_candidates(workspace: config.Workspace, industry: str = "all") -> list[dict[str, Any]]:
     """Return unaudited keywords with enough volume, most promising first."""
-    gkp = load_gkp_metrics(workspace.gkp)
-    audited = {canonicalize_for_dedup(row["keyword"]) for row in load_audited(workspace)}
+    gkp = load_gkp_lookup(workspace.gkp)
+    audited_keywords = [row["keyword"] for row in load_audited(workspace)]
+    audited = {canonicalize_for_dedup(k) for k in audited_keywords}
+    covered = {same_searches_key(gkp.get(normalize_gkp_keyword(k))) for k in audited_keywords} - {None}
     candidates: list[dict[str, Any]] = []
     for canonical, members in group_by_canonical(load_keyword_pool(workspace, industry)).items():
         if canonical in audited:
@@ -331,11 +352,23 @@ def select_audit_candidates(workspace: config.Workspace, industry: str = "all") 
         if volume[0] < config.MIN_MONTHLY_SEARCHES:
             continue
         keyword = best["keyword"]
-        priority = volume[1] * config.get_topic_rpm(best["industry"])[1]
-        priority *= 1.0 if has_tool_word(keyword) else 0.3
-        priority *= config.GOOGLE_NATIVE_TOOL_FACTOR if is_google_native_tool(keyword) else 1.0
-        candidates.append({**best, "_priority": priority})
-    return sorted(candidates, key=lambda c: (-c["_priority"], c["keyword"]))
+        demand = volume[1] * (1.0 if has_tool_word(keyword) else 0.3)
+        demand *= config.GOOGLE_NATIVE_TOOL_FACTOR if is_google_native_tool(keyword) else 1.0
+        # A new site cannot win "mortgage calculator"; spend credits there last.
+        demand *= config.HEAD_TERM_FACTOR if volume[0] >= config.HEAD_TERM_MIN_SEARCHES else 1.0
+        candidates.append({**best, "_demand": demand, "_priority": _priority(demand, best["industry"])})
+    candidates.sort(key=lambda c: (-c["_priority"], c["keyword"]))
+
+    # One credit per set of searches: synonyms and folded variants share one results page.
+    unique: list[dict[str, Any]] = []
+    for candidate in candidates:
+        entry = gkp.get(candidate["keyword"]) or {}
+        keys = {same_searches_key(entry), entry.get("keyword")} - {None}
+        if keys & covered:
+            continue
+        covered |= keys
+        unique.append(candidate)
+    return unique
 
 
 def run_serp_audit(
@@ -364,7 +397,10 @@ def run_serp_audit(
         for c in shortlist
         if not labels[c["keyword"]]["is_tool_query"] or labels[c["keyword"]]["is_medical"]
     ]
-    chosen = [c for c in shortlist if c["keyword"] not in set(rejected)][: max(0, budget)]
+    chosen = [c for c in shortlist if c["keyword"] not in set(rejected)]
+    # A keyword is found under one seed's industry but may be about another; now its real topic is known.
+    chosen.sort(key=lambda c: (-_priority(c["_demand"], labels[c["keyword"]]["topic"]), c["keyword"]))
+    chosen = chosen[: max(0, budget)]
 
     serper_cache = DiskCache(config.CACHE_DIR, namespace="serper")
     gemini_cache = DiskCache(config.CACHE_DIR, namespace="gemini")

@@ -11,7 +11,7 @@ import pipeline.volume as volume_mod
 from pipeline.triage import heuristic_triage
 from pipeline.volume import export_gkp_batches, keywords_needing_volume, load_keyword_pool, volume_range
 from tests.conftest import audited_row
-from utils.gkp import import_gkp, load_gkp_metrics, parse_gkp_csv
+from utils.gkp import GkpLookup, import_gkp, load_gkp_metrics, parse_gkp_csv, same_searches_key
 from utils.storage import atomic_write_json
 
 HEADER = (
@@ -139,3 +139,30 @@ def test_batches_leave_out_phrases_gemini_rejects(workspace: config.Workspace, m
 
 def test_every_topic_is_described_to_gemini() -> None:
     assert set(config.TOPIC_DESCRIPTIONS) == {*config.INDUSTRY_CONFIGS, *config.EXTRA_TOPIC_RPM_USD}
+
+
+def test_lookup_finds_respelled_and_folded_keywords() -> None:
+    lookup = GkpLookup(
+        {
+            "6 3 wire for generator": {"monthly_searches": 50},
+            "ab test calculator": {"monthly_searches": 500},
+            "dkim check": {"monthly_searches": 5000},
+            "binary to text": {"monthly_searches": 50000},
+            "nyt rent vs buy calculator": {"monthly_searches": 7},
+            "spf checker tool": {"monthly_searches": None},
+            "spf check tool": {"monthly_searches": 9},
+        }
+    )
+    found = {
+        k: (lookup.get(k) or {}).get("monthly_searches")
+        for k in ("6/3 wire for generator", "a b test calculator", "dkim checker", "rent vs buy calculator nyt")
+    }
+    assert list(found.values()) == [50, 500, 5000, 7]
+    assert lookup.get("text to binary") is None  # the reverse conversion is a different search
+    assert lookup.get("spf checker tool") == {"monthly_searches": None}  # an exact answer wins
+
+
+def test_same_searches_key_needs_bids() -> None:
+    entry = {"monthly_searches": 5000, "cpc_low": 33.47, "cpc_high": 464.79}
+    assert same_searches_key(entry) == same_searches_key(dict(entry))
+    assert same_searches_key({"monthly_searches": 5000}) is None

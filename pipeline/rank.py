@@ -11,13 +11,13 @@ import pandas as pd
 import config
 from pipeline.feedback import compute_calibration, load_gsc, measured_click_share
 from pipeline.report import render_report
-from pipeline.serp_audit import align_classifications, find_dominant_domain
+from pipeline.serp_audit import align_classifications, correct_page_types, find_dominant_domain
 from pipeline.triage import triage_keywords
 from pipeline.volume import load_audited, volume_range
 from utils.domain_rank import DomainRanks, load_domain_ranks
 from utils.filters import canonicalize_for_dedup, has_stale_year, is_google_native_tool
 from utils.fx import get_fx_to_usd
-from utils.gkp import load_gkp_metrics, normalize_gkp_keyword
+from utils.gkp import load_gkp_lookup, normalize_gkp_keyword
 from utils.scoring import (
     combine_trend,
     compute_difficulty,
@@ -157,7 +157,7 @@ def build_rows(
     fx_override: float | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
     """Compute every metric for every audited keyword. Returns `(rows, calibration)`."""
-    gkp = load_gkp_metrics(workspace.gkp)
+    gkp = load_gkp_lookup(workspace.gkp)
     trends = load_json(workspace.trends, {}).get("keywords", {})
     gsc = load_gsc(workspace)
     fx_rates: dict[str, float | None] = {}
@@ -172,7 +172,10 @@ def build_rows(
         volume = volume_range(entry)
         organic = item.get("organic_results") or []
         competition = compute_difficulty(
-            align_classifications(organic, audit.get("result_classifications") or []), ranks
+            correct_page_types(
+                keyword, organic, align_classifications(organic, audit.get("result_classifications") or [])
+            ),
+            ranks,
         )
         verdict, reason = decide_verdict(
             audit=audit,
@@ -198,7 +201,11 @@ def build_rows(
         trend_row = trends.get(keyword) or {}
         # Rows audited before the rebuild carry a direction from the old batched Trends step.
         direction = trend_row.get("trend") or str(item.get("trend_slope") or "unknown")
-        trend = combine_trend(direction, entry.get("yoy_change_pct"))
+        trend = combine_trend(
+            direction,
+            entry.get("yoy_change_pct"),
+            is_bucketed=bool(entry.get("monthly_searches_is_range")),
+        )
 
         native = is_google_native_tool(keyword)
         widget = bool(audit.get("google_widget_blocks_clicks"))
@@ -213,7 +220,7 @@ def build_rows(
             risks.append("financial: accuracy matters")
         if label["brand"]:
             risks.append(f"brand name: {label['brand']}")
-        if trend in {"declining", "conflicting"}:
+        if trend in {"declining", "maybe declining", "conflicting"}:
             risks.append(f"trend {trend}")
 
         gsc_row = gsc.get(keyword)

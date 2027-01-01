@@ -318,3 +318,74 @@ def load_gkp_metrics(path: Path) -> dict[str, dict[str, Any]]:
         for k, v in (payload.get("keywords") or {}).items()
         if isinstance(v, dict)
     }
+
+
+_SAME_ACTION = {
+    "checker": "check",
+    "checking": "check",
+    "tester": "test",
+    "converter": "convert",
+    "conversion": "convert",
+    "calculation": "calculator",
+    "creator": "generator",
+    "create": "generator",
+}
+
+
+def _squashed_key(keyword: str) -> str:
+    """Ignore spaces and punctuation: Planner returns "6/3 wire" as "6 3 wire"."""
+    return re.sub(r"[\s/_-]", "", keyword)
+
+
+def _variant_key(keyword: str) -> str:
+    """Match close variants that Planner folds into one row ("dkim checker" -> "dkim check")."""
+    tokens = [_SAME_ACTION.get(t, t) for t in re.split(r"[\s/_-]+", keyword) if t]
+    # Word order carries meaning only in conversions ("binary to text" is not "text to binary").
+    return " ".join(tokens if "to" in tokens else sorted(tokens))
+
+
+class GkpLookup:
+    """Find a keyword's metrics even when Planner answered under a respelled or folded variant."""
+
+    def __init__(self, metrics: dict[str, dict[str, Any]]) -> None:
+        self._exact = metrics
+        self._squashed: dict[str, dict[str, Any]] = {}
+        self._variants: dict[str, dict[str, Any]] = {}
+        for keyword, entry in metrics.items():
+            for index, key in ((self._squashed, _squashed_key(keyword)), (self._variants, _variant_key(keyword))):
+                current = index.get(key)
+                if current is None or (entry.get("monthly_searches") or -1) > (current.get("monthly_searches") or -1):
+                    index[key] = entry
+
+    def get(self, keyword: str) -> dict[str, Any] | None:
+        """Return the entry for `keyword`; an exact answer always wins, even "no data"."""
+        for index, key in (
+            (self._exact, keyword),
+            (self._squashed, _squashed_key(keyword)),
+            (self._variants, _variant_key(keyword)),
+        ):
+            if key in index:
+                return index[key]
+        return None
+
+
+def load_gkp_lookup(path: Path) -> GkpLookup:
+    """Load imported metrics for reading."""
+    return GkpLookup(load_gkp_metrics(path))
+
+
+def same_searches_key(entry: dict[str, Any] | None) -> tuple[Any, ...] | None:
+    """Identify keywords Planner treats as the same searches.
+
+    Synonyms ("dscr calculator", "debt service coverage ratio calculator") come back with identical
+    bids to the cent. Returns None when there are no bids to compare.
+    """
+    if not entry or entry.get("cpc_low") is None or entry.get("cpc_high") is None:
+        return None
+    return (
+        entry.get("monthly_searches"),
+        entry["cpc_low"],
+        entry["cpc_high"],
+        entry.get("gkp_competition_index"),
+        entry.get("currency"),
+    )
