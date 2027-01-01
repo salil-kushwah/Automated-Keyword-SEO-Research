@@ -219,3 +219,14 @@ def test_unit_conversions_count_as_google_tools_in_any_wording() -> None:
         assert is_google_native_tool(keyword), keyword
     for keyword in ("px to rem", "amps to watts", "time to decimal calculator", "feet to linear feet", "jwt decoder"):
         assert not is_google_native_tool(keyword), keyword
+
+
+def test_audit_key_joins_wordings_of_one_page() -> None:
+    from utils.filters import audit_key
+
+    assert audit_key("crossword finder") == audit_key("crossword helper") == audit_key("crossword solver")
+    assert audit_key("amp to kilowatt calculator") == audit_key("convert amps to kw")
+    assert audit_key("px to rem") != audit_key("rem to px")
+    assert audit_key("bingo card maker") == audit_key("bingo card generator")
+    assert audit_key("word search generator") != audit_key("word search solver")
+    assert audit_key("tire size calculator") != audit_key("tire size comparison")

@@ -176,12 +176,12 @@ def test_synonyms_share_one_credit_and_giants_come_last(workspace: config.Worksp
                 "dscr calculator": {"keyword": "dscr calculator", **bids},
                 "debt ratio calculator": {"keyword": "debt ratio calculator", **bids},
                 "spf check": {"keyword": "spf check", "monthly_searches": 300},
-                "huge calculator": {"keyword": "huge calculator", "monthly_searches": 200_000},
+                "huge calculator": {"keyword": "huge calculator", "monthly_searches": 2_000_000},
             }
         },
     )
     found = [c["keyword"] for c in select_audit_candidates(workspace)]
-    assert found[:2] == ["debt ratio calculator", "huge calculator"]
+    assert found[:2] == ["dscr calculator", "huge calculator"]
     assert len(found) == 3 and found[2] in {"spf check", "spf checker"}  # one credit, either spelling
     atomic_write_json(workspace.audited, {"opportunities": [audited_row("dscr calculator")]})
     assert "debt ratio calculator" not in [c["keyword"] for c in select_audit_candidates(workspace)]

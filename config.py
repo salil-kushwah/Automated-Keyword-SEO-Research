@@ -586,9 +586,10 @@ SERPER_URL = "https://google.serper.dev/search"
 SERPER_NUM_RESULTS = 10
 SERPER_TIMEOUT_SEC = 15
 SERPER_MAX_RETRIES = 3
-# Searches this big belong to giant sites, so they are audited last.
-HEAD_TERM_MIN_SEARCHES = 100_000
-HEAD_TERM_FACTOR = 0.01
+# Searches this big belong to giant sites, so they are audited last. (100k-1M stays in: 2 of the first 8 passed.)
+HEAD_TERM_MIN_SEARCHES = 1_000_000
+HEAD_TERM_FACTOR = 0.001
+AUDIT_MAX_TOPIC_SHARE = 0.2  # no topic may use more of one run's credits, unless nothing else is left
 AUDIT_NATIVE_FACTOR = 0.01  # Google shows its own tool, so audit these last too
 DEFAULT_SERP_BUDGET = 100  # max NEW keywords (= paid Serper credits) per run
 SERP_DOMINANT_ROOT_THRESHOLD = 3
@@ -682,6 +683,7 @@ SCORE_100_REVENUE_USD = 50.0  # likely monthly revenue that earns a score of 100
 GOOGLE_NATIVE_TOOL_PATTERNS: tuple[str, ...] = (
     r"^(?:online |free |simple |basic )?calculator(?: online| free)?$",
     r"^(?:simple |free )?mortgage calculator$",
+    r"^(?:google|standard|normal|regular|math|calc|basic|scientific|conversion) (?:calculator|math|free)(?: app)?$",
     r"^(?:percentage|percent|tip|scientific) calculator$",
     r"^(?:online )?(?:timer|stopwatch|metronome|color picker|colour picker|speed test|internet speed test)$",
     r"^(?:coin flip|flip a coin|dice roller|roll a dice?|random number generator|spinner|bubble level|guitar tuner)$",

@@ -17,7 +17,7 @@ import config
 from pipeline.triage import triage_keywords
 from pipeline.volume import group_by_canonical, load_audited, load_keyword_pool, volume_range
 from utils.cache import DiskCache, compute_md5
-from utils.filters import canonicalize_for_dedup, extract_root_domain, has_tool_word, is_google_native_tool, title_names_same_tool
+from utils.filters import audit_key, canonicalize_for_dedup, extract_root_domain, has_tool_word, is_google_native_tool, title_names_same_tool
 from utils.gkp import load_gkp_lookup, normalize_gkp_keyword, same_searches_key
 from utils.llm import GeminiDailyQuotaError, default_genai_client_factory, generate_structured_json
 from utils.storage import atomic_write_json, upsert_records
@@ -334,12 +334,28 @@ def _priority(demand: float, topic: str) -> float:
     return demand * config.get_topic_rpm(topic)[1]
 
 
+def _share_between_topics(
+    ordered: list[dict[str, Any]], labels: dict[str, dict[str, Any]], budget: int
+) -> list[dict[str, Any]]:
+    """Take the best `budget` keywords, capping each topic while other topics still have some."""
+    cap = max(1, int(budget * config.AUDIT_MAX_TOPIC_SHARE))
+    taken: Counter[str] = Counter()
+    first: list[dict[str, Any]] = []
+    spare: list[dict[str, Any]] = []
+    for candidate in ordered:
+        topic = labels[candidate["keyword"]]["topic"]
+        (first if taken[topic] < cap else spare).append(candidate)
+        taken[topic] += 1
+    return (first + spare)[:budget]
+
+
 def select_audit_candidates(workspace: config.Workspace, industry: str = "all") -> list[dict[str, Any]]:
     """Return unaudited keywords with enough volume, most promising first."""
     gkp = load_gkp_lookup(workspace.gkp)
     audited_keywords = [row["keyword"] for row in load_audited(workspace)]
     audited = {canonicalize_for_dedup(k) for k in audited_keywords}
     covered = {same_searches_key(gkp.get(normalize_gkp_keyword(k))) for k in audited_keywords} - {None}
+    covered |= {("page", audit_key(k)) for k in audited_keywords}
     candidates: list[dict[str, Any]] = []
     for canonical, members in group_by_canonical(load_keyword_pool(workspace, industry)).items():
         if canonical in audited:
@@ -357,13 +373,16 @@ def select_audit_candidates(workspace: config.Workspace, industry: str = "all") 
         # A new site cannot win "mortgage calculator"; spend credits there last.
         demand *= config.HEAD_TERM_FACTOR if volume[0] >= config.HEAD_TERM_MIN_SEARCHES else 1.0
         candidates.append({**best, "_demand": demand, "_priority": _priority(demand, best["industry"])})
-    candidates.sort(key=lambda c: (-c["_priority"], c["keyword"]))
+    # On a tie, prefer a phrase people typed (autocomplete) over Planner's, and the plainer wording.
+    candidates.sort(
+        key=lambda c: (-c["_priority"], c["source"] == "planner", len(c["keyword"].split()), c["keyword"])
+    )
 
     # One credit per set of searches: synonyms and folded variants share one results page.
     unique: list[dict[str, Any]] = []
     for candidate in candidates:
         entry = gkp.get(candidate["keyword"]) or {}
-        keys = {same_searches_key(entry), entry.get("keyword")} - {None}
+        keys = {same_searches_key(entry), entry.get("keyword"), ("page", audit_key(candidate["keyword"]))} - {None}
         if keys & covered:
             continue
         covered |= keys
@@ -399,8 +418,8 @@ def run_serp_audit(
     ]
     chosen = [c for c in shortlist if c["keyword"] not in set(rejected)]
     # A keyword is found under one seed's industry but may be about another; now its real topic is known.
-    chosen.sort(key=lambda c: (-_priority(c["_demand"], labels[c["keyword"]]["topic"]), c["keyword"]))
-    chosen = chosen[: max(0, budget)]
+    chosen.sort(key=lambda c: -_priority(c["_demand"], labels[c["keyword"]]["topic"]))  # stable: keeps tie order
+    chosen = _share_between_topics(chosen, labels, max(0, budget))
 
     serper_cache = DiskCache(config.CACHE_DIR, namespace="serper")
     gemini_cache = DiskCache(config.CACHE_DIR, namespace="gemini")

@@ -98,12 +98,36 @@ def matches_blocklist(text: str) -> bool:
 _UNIT = (
     r"(?:inch(?:es)?|in|cm|mm|centimet(?:er|re)s?|millimet(?:er|re)s?|feet|foot|ft|met(?:er|re)s?|miles?|"
     r"kilomet(?:er|re)s?|km|yards?|kg|kgs|kilos?|kilograms?|lbs?|pounds?|ounces?|oz|grams?|grammes?|lit(?:er|re)s?|"
-    r"gallons?|ml|cups?|celsius|fahrenheit|centigrade|c|f|mph|kph|acres?|hectares?|mb|gb|tb|kb)"
+    r"gallons?|ml|cups?|celsius|fahrenheit|f[ae]r[a-z]+|centigrade|centig|0z|c|f|mph|kph|acres?|hectares?|mb|gb|tb|kb)"
 )
 _UNIT_PAIR_RE = re.compile(rf"^{_UNIT} (?:to|in|into) {_UNIT}$")
 _CONVERSION_FILLER_RE = re.compile(
-    r"^\d+(?:\.\d+)? |\b(?:convert(?:er|ing)?|conversions?|calculat(?:e|or)|changing|change|chart|degrees?|from|of|for)\b"
+    r"^\d+(?:\.\d+)? |\b(?:convert(?:er|ing|idor)?|transfer|conversions?|calculat(?:e|or)|changing|change|chart|degrees?|from|of|for)\b"
 )
+
+
+_AUDIT_SYNONYMS = {
+    "maker": "generator", "creator": "generator", "builder": "generator", "create": "generator",
+    "finder": "solver", "helper": "solver", "checker": "test", "check": "test", "tester": "test",
+    "ampere": "amp", "kw": "kilowatt", "w": "watt", "wattage": "watt", "hp": "horsepower",
+    "compounding": "compound", "compounded": "compound", "payroll": "paycheck", "financial": "finance",
+}
+_AUDIT_FILLER = {
+    "to", "calculator", "calculate", "converter", "convert", "conversion", "counter", "for", "of", "in", "my", "best",
+    "with", "and", "today", "solver",
+}
+
+
+def audit_key(keyword: str) -> str:
+    """Name the page a keyword would need, so one credit covers every wording of it.
+
+    "crossword finder" = "crossword helper"; "amp to kw" = "convert amps to kilowatts".
+    """
+    words = [_AUDIT_SYNONYMS.get(w, w) for w in canonicalize_for_dedup(keyword).split()]
+    words = ["horsepower" if w == "horse" else w for w in words if w != "power"] if "horse" in words else words
+    core = [w for w in words if w not in _AUDIT_FILLER] or words
+    # Conversions keep their direction: Google ranks different pages for "px to rem" and "rem to px".
+    return " to ".join(core) if "to" in words else " ".join(sorted(set(core)))
 
 
 def is_google_native_tool(keyword: str) -> bool:
