@@ -596,6 +596,12 @@ KEYWORD_CORRECTIONS: dict[str, dict[str, object]] = {
     "map calculator": {"is_medical": True},  # mean arterial pressure
     "live camera to camera": {"is_tool_query": False},  # video chat with strangers
     "deck checker": {"topic": "game_helpers"},  # card game decks, not building work
+    "web cam to cam": {"is_tool_query": False},  # video chat with strangers
+    "case checker": {"is_tool_query": False},  # US immigration case status
+    "cutting calculator": {"is_medical": True},  # calories for losing weight
+    "rpg builder": {"is_tool_query": False},  # game engines to install
+    "builder planner": {"is_tool_query": False},  # paper planners
+    "fence generator": {"is_tool_query": False},  # electric fence hardware
 }
 AUDIT_NATIVE_FACTOR = 0.01  # Google shows its own tool, so audit these last too
 DEFAULT_SERP_BUDGET = 100  # max NEW keywords (= paid Serper credits) per run
