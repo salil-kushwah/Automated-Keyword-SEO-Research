@@ -56,11 +56,14 @@ def build_seed_queries(
     queries: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for ind_key, seed_list in pairs:
+        topic_modifiers = modifier_list
+        if modifiers is None:
+            topic_modifiers = configs.get(ind_key, {}).get("modifiers") or modifier_list
         for seed in seed_list:
             clean_seed = seed.strip().lower()
             if not clean_seed:
                 continue
-            for modifier in modifier_list:
+            for modifier in topic_modifiers:
                 clean_mod = modifier.strip().lower()
                 if not clean_mod:
                     continue

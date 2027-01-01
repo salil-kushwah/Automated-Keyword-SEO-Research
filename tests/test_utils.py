@@ -210,3 +210,12 @@ def test_llm_retries_then_falls_back_on_daily_quota() -> None:
 
     with pytest.raises(GeminiDailyQuotaError):
         _ask(gemini_client(RuntimeError("GenerateRequestsPerDay")))
+
+
+def test_unit_conversions_count_as_google_tools_in_any_wording() -> None:
+    from utils.filters import is_google_native_tool
+
+    for keyword in ("1 inch to mm", "conversion lbs to kilogram", "convert ounces to pounds calculator", "cm to feet"):
+        assert is_google_native_tool(keyword), keyword
+    for keyword in ("px to rem", "amps to watts", "time to decimal calculator", "feet to linear feet", "jwt decoder"):
+        assert not is_google_native_tool(keyword), keyword

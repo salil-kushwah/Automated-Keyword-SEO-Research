@@ -9,7 +9,7 @@ from typing import Any
 import config
 from pipeline.triage import triage_keywords
 from utils.filters import canonicalize_for_dedup, has_stale_year, has_tool_word, matches_blocklist
-from utils.gkp import load_gkp_lookup, normalize_gkp_keyword
+from utils.gkp import load_gkp_lookup, load_gkp_metrics, normalize_gkp_keyword
 from utils.storage import atomic_write_text, filter_compatible_records, load_json
 
 
@@ -56,6 +56,12 @@ def load_keyword_pool(
         # Page slugs are noisy, so they must name a tool.
         if has_tool_word(row["keyword"]):
             found.append((row["keyword"], str(row.get("industry") or "general"), "sitemap"))
+
+    for keyword, entry in load_gkp_metrics(workspace.gkp).items():
+        # Keyword Planner's own ideas (from "Start with a website") arrive with volume but no topic.
+        volume = volume_range(entry)
+        if volume and volume[0] >= config.MIN_MONTHLY_SEARCHES and has_tool_word(keyword):
+            found.append((keyword, "general", "planner"))
 
     pool: dict[str, dict[str, Any]] = {}
     for raw, ind, source in found:

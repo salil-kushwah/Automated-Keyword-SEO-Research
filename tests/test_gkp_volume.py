@@ -8,6 +8,7 @@ import pytest
 
 import config
 import pipeline.volume as volume_mod
+from pipeline.harvest import build_seed_queries
 from pipeline.triage import heuristic_triage
 from pipeline.volume import export_gkp_batches, keywords_needing_volume, load_keyword_pool, volume_range
 from tests.conftest import audited_row
@@ -173,3 +174,21 @@ def test_related_searches_of_too_hard_keywords_are_left_out(workspace: config.Wo
     wanted = {m["keyword"] for m in keywords_needing_volume(workspace, too_hard=frozenset({"cps test"}))}
     assert "right click cps test" not in wanted
     assert "right click cps test" in {m["keyword"] for m in keywords_needing_volume(workspace)}
+
+
+def test_planner_ideas_join_the_pool_when_they_name_a_tool(workspace: config.Workspace) -> None:
+    entries = {
+        "webcam test": {"monthly_searches": 31623, "monthly_searches_min": 10_000},
+        "tiny thing calculator": {"monthly_searches": 32, "monthly_searches_min": 10},
+        "webcam shop": {"monthly_searches": 31623, "monthly_searches_min": 10_000},
+        "no data calculator": {"monthly_searches": None},
+    }
+    atomic_write_json(workspace.gkp, {"keywords": entries})
+    assert [(r["keyword"], r["source"]) for r in load_keyword_pool(workspace)] == [("webcam test", "planner")]
+
+
+def test_topics_can_use_their_own_modifiers() -> None:
+    configs = {"a": {"seeds": ["wheel"], "modifiers": ["spinner"]}, "b": {"seeds": ["jwt"]}}
+    queries = [q["query"] for q in build_seed_queries(industry_configs=configs)]
+    assert queries[0] == "wheel spinner"
+    assert queries[1:] == [f"jwt {m}" for m in config.INTENT_MODIFIERS]

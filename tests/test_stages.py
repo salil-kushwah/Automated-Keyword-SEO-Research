@@ -181,7 +181,8 @@ def test_synonyms_share_one_credit_and_giants_come_last(workspace: config.Worksp
         },
     )
     found = [c["keyword"] for c in select_audit_candidates(workspace)]
-    assert found == ["debt ratio calculator", "huge calculator", "spf checker"]
+    assert found[:2] == ["debt ratio calculator", "huge calculator"]
+    assert len(found) == 3 and found[2] in {"spf check", "spf checker"}  # one credit, either spelling
     atomic_write_json(workspace.audited, {"opportunities": [audited_row("dscr calculator")]})
     assert "debt ratio calculator" not in [c["keyword"] for c in select_audit_candidates(workspace)]
 

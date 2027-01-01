@@ -353,7 +353,7 @@ def select_audit_candidates(workspace: config.Workspace, industry: str = "all") 
             continue
         keyword = best["keyword"]
         demand = volume[1] * (1.0 if has_tool_word(keyword) else 0.3)
-        demand *= config.GOOGLE_NATIVE_TOOL_FACTOR if is_google_native_tool(keyword) else 1.0
+        demand *= config.AUDIT_NATIVE_FACTOR if is_google_native_tool(keyword) else 1.0
         # A new site cannot win "mortgage calculator"; spend credits there last.
         demand *= config.HEAD_TERM_FACTOR if volume[0] >= config.HEAD_TERM_MIN_SEARCHES else 1.0
         candidates.append({**best, "_demand": demand, "_priority": _priority(demand, best["industry"])})

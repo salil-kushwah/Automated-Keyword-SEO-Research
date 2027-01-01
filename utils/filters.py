@@ -61,7 +61,7 @@ _TOOL_WORD_RE = re.compile(
     r"formatters?|editors?|viewers?|parsers?|encoders?|decoders?|encode|decode|makers?|builders?|creators?|"
     r"estimators?|analy[sz]ers?|optimi[sz]ers?|compressors?|minifiers?|counters?|timers?|translators?|"
     r"simulators?|planners?|trackers?|lookup|finders?|visuali[sz]ers?|previewers?|preview|pickers?|scanners?|"
-    r"debuggers?|diff|beautifiers?|graders?|solvers?)\b",
+    r"debuggers?|unscramblers?|resizers?|spinners?|diff|beautifiers?|graders?|solvers?)\b",
     flags=re.IGNORECASE,
 )
 _CONVERSION_RE = re.compile(r"^(?!(?:how|where|when|what|ways?|shipping|flights?|guide|introduction|intro|welcome|back|add|translate)\b)(?:\S+ ){1,2}to \S+(?: \S+)?$", re.IGNORECASE)
@@ -95,10 +95,24 @@ def matches_blocklist(text: str) -> bool:
     return bool(soft is not None and soft.search(clean) and not _TOOL_WORD_RE.search(clean))
 
 
+_UNIT = (
+    r"(?:inch(?:es)?|in|cm|mm|centimet(?:er|re)s?|millimet(?:er|re)s?|feet|foot|ft|met(?:er|re)s?|miles?|"
+    r"kilomet(?:er|re)s?|km|yards?|kg|kgs|kilos?|kilograms?|lbs?|pounds?|ounces?|oz|grams?|grammes?|lit(?:er|re)s?|"
+    r"gallons?|ml|cups?|celsius|fahrenheit|centigrade|c|f|mph|kph|acres?|hectares?|mb|gb|tb|kb)"
+)
+_UNIT_PAIR_RE = re.compile(rf"^{_UNIT} (?:to|in|into) {_UNIT}$")
+_CONVERSION_FILLER_RE = re.compile(
+    r"^\d+(?:\.\d+)? |\b(?:convert(?:er|ing)?|conversions?|calculat(?:e|or)|changing|change|chart|degrees?|from|of|for)\b"
+)
+
+
 def is_google_native_tool(keyword: str) -> bool:
     """Return True if Google answers this search with its own built-in tool."""
     clean = " ".join(keyword.lower().split())
-    return any(re.match(pattern, clean) for pattern in config.GOOGLE_NATIVE_TOOL_PATTERNS)
+    if any(re.match(pattern, clean) for pattern in config.GOOGLE_NATIVE_TOOL_PATTERNS):
+        return True
+    # "1 inch to mm" and "conversion lbs to kg" get the same built-in converter as "inch to mm".
+    return bool(_UNIT_PAIR_RE.match(" ".join(_CONVERSION_FILLER_RE.sub(" ", clean).split())))
 
 
 def get_current_year() -> int:
