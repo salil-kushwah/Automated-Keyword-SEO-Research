@@ -690,6 +690,7 @@ SCORE_100_REVENUE_USD = 50.0  # likely monthly revenue that earns a score of 100
 GOOGLE_NATIVE_TOOL_PATTERNS: tuple[str, ...] = (
     r"^(?:online |free |simple |basic )?calculator(?: online| free)?$",
     r"^(?:simple |free )?mortgage calculator$",
+    r"^(?:show|use|us|my|open|big|smart|good|website|calculate) (?:me a )?calculator$",  # wants any calculator
     r"^(?:google|standard|normal|regular|math|calc|basic|scientific|conversion) (?:calculator|math|free)(?: app)?$",
     r"^(?:percentage|percent|tip|scientific) calculator$",
     r"^(?:online )?(?:timer|stopwatch|metronome|color picker|colour picker|speed test|internet speed test)$",

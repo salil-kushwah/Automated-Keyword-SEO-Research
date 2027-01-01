@@ -98,7 +98,7 @@ def matches_blocklist(text: str) -> bool:
 _UNIT = (
     r"(?:inch(?:es)?|in|cm|mm|centimet(?:er|re)s?|millimet(?:er|re)s?|feet|foot|ft|met(?:er|re)s?|miles?|"
     r"kilomet(?:er|re)s?|km|yards?|kg|kgs|kilos?|libras?|kilograms?|lbs?|pounds?|ounces?|oz|grams?|grammes?|lit(?:er|re)s?|"
-    r"gallons?|ml|cups?|celsius|fahrenheit|f[ae]r[a-z]+|centigrade|centig|0z|c|f|mph|kph|acres?|hectares?|mb|gb|tb|kb)"
+    r"gallons?|ml|cups?|celsius|fahrenheit|f[ae]r[a-z]+|centigrade|centig|0z|c|f|mph|kph|acres?|hectares?|mb|gb|tb|kb|(?:kilo|mega|giga|tera)?bytes?|mbps|gbps)"
 )
 _UNIT_PAIR_RE = re.compile(rf"^{_UNIT} (?:to|in|into|and) {_UNIT}$")
 _CONVERSION_FILLER_RE = re.compile(
