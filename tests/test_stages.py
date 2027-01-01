@@ -187,6 +187,21 @@ def test_synonyms_share_one_credit_and_giants_come_last(workspace: config.Worksp
     assert "debt ratio calculator" not in [c["keyword"] for c in select_audit_candidates(workspace)]
 
 
+def test_kinds_of_keyword_that_kept_failing_move_down(workspace: config.Workspace) -> None:
+    _ready(workspace, {"a calculator": 50_000, "b calculator": 5000})
+    assert [c["keyword"] for c in select_audit_candidates(workspace)] == ["a calculator", "b calculator"]
+    past = [{"verdict": "TOO_HARD", "topic": "x", "volume_low": 10_000}] * 200
+    past += [{"verdict": "BUILD", "topic": "y", "volume_low": 1000}] * 200
+    assert [c["keyword"] for c in select_audit_candidates(workspace, past=past)] == ["b calculator", "a calculator"]
+
+
+def test_longer_versions_of_a_keyword_wait(workspace: config.Workspace) -> None:
+    _ready(workspace, {"fence calculator": 5000, "fence calculator wood": 4000, "b calculator": 500})
+    session = _session(_serper_response)
+    _audit(workspace, session, TriageBatch(items=[]), _classification(), budget=2)
+    assert [c["q"] for c in session.calls] == ["fence calculator", "b calculator"]
+
+
 def test_audit_respects_budget_then_continues_where_it_stopped(workspace: config.Workspace) -> None:
     _ready(workspace, {"a calculator": 5000, "b calculator": 500, "c calculator": 300})
     session = _session(_serper_response)

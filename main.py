@@ -110,7 +110,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
             print("[Harvest] Google stopped answering. Results so far are saved; re-run later.")
 
     if "audit" in steps:
-        res = run_serp_audit(workspace, industry=args.industry, budget=args.budget)
+        past = run_rank(workspace, fx_override=args.fx_to_usd)["rows"]
+        res = run_serp_audit(workspace, industry=args.industry, budget=args.budget, past=past)
         print(f"[Audit] {res['audited_this_run']}/{res['selected']} audited, {res['serper_calls']} Serper credits used, "
               f"{len(res['rejected_by_triage'])} rejected before spending, {len(res['failed'])} failed, "
               f"{res['candidates_available']} were ready")

@@ -590,6 +590,7 @@ SERPER_MAX_RETRIES = 3
 HEAD_TERM_MIN_SEARCHES = 1_000_000
 HEAD_TERM_FACTOR = 0.001
 AUDIT_MAX_TOPIC_SHARE = 0.2  # no topic may use more of one run's credits, unless nothing else is left
+AUDIT_ODDS_PRIOR = 8  # past results needed before a topic's own pass rate outweighs the average
 AUDIT_NATIVE_FACTOR = 0.01  # Google shows its own tool, so audit these last too
 DEFAULT_SERP_BUDGET = 100  # max NEW keywords (= paid Serper credits) per run
 SERP_DOMINANT_ROOT_THRESHOLD = 3

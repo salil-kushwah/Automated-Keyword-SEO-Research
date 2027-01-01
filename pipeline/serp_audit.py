@@ -20,6 +20,7 @@ from utils.cache import DiskCache, compute_md5
 from utils.filters import audit_key, canonicalize_for_dedup, extract_root_domain, has_tool_word, is_google_native_tool, title_names_same_tool
 from utils.gkp import load_gkp_lookup, normalize_gkp_keyword, same_searches_key
 from utils.llm import GeminiDailyQuotaError, default_genai_client_factory, generate_structured_json
+from utils.scoring import build_pass_odds
 from utils.storage import atomic_write_json, upsert_records
 
 SERP_AUDIT_PROMPT_VERSION = "v7"
@@ -330,27 +331,49 @@ def find_dominant_domain(organic_results: list[dict[str, Any]]) -> str | None:
     return top[0][0] if top and top[0][1] >= config.SERP_DOMINANT_ROOT_THRESHOLD else None
 
 
-def _priority(demand: float, topic: str) -> float:
-    return demand * config.get_topic_rpm(topic)[1]
+def _priority(candidate: dict[str, Any], topic: str, odds: Callable[[str, int], float]) -> float:
+    """Expected value of auditing: searches x ad value x how often similar keywords were winnable."""
+    return candidate["_demand"] * config.get_topic_rpm(topic)[1] * odds(topic, candidate["_volume_low"])
 
 
 def _share_between_topics(
-    ordered: list[dict[str, Any]], labels: dict[str, dict[str, Any]], budget: int
+    ordered: list[dict[str, Any]], labels: dict[str, dict[str, Any]], budget: int, audited: list[str]
 ) -> list[dict[str, Any]]:
-    """Take the best `budget` keywords, capping each topic while other topics still have some."""
+    """Take the best `budget` keywords, capping each topic while other topics still have some.
+
+    "fence calculator wood" mostly repeats the result of "fence calculator", so longer versions of an
+    audited or chosen keyword wait until nothing else is left.
+    """
+    parents = {words for k in audited if len(words := frozenset(k.split())) > 1}
     cap = max(1, int(budget * config.AUDIT_MAX_TOPIC_SHARE))
     taken: Counter[str] = Counter()
     first: list[dict[str, Any]] = []
     spare: list[dict[str, Any]] = []
+    repeats: list[dict[str, Any]] = []
     for candidate in ordered:
         topic = labels[candidate["keyword"]]["topic"]
-        (first if taken[topic] < cap else spare).append(candidate)
+        words = frozenset(candidate["keyword"].split())
+        if any(parent < words for parent in parents):
+            repeats.append(candidate)
+            continue
+        if taken[topic] >= cap:
+            spare.append(candidate)
+            continue
+        first.append(candidate)
         taken[topic] += 1
-    return (first + spare)[:budget]
+        if len(words) > 1:
+            parents.add(words)
+    return (first + spare + repeats)[:budget]
 
 
-def select_audit_candidates(workspace: config.Workspace, industry: str = "all") -> list[dict[str, Any]]:
-    """Return unaudited keywords with enough volume, most promising first."""
+def select_audit_candidates(
+    workspace: config.Workspace, industry: str = "all", past: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """Return unaudited keywords with enough volume, most promising first.
+
+    `past` is the ranked rows of earlier audits; kinds of keyword that kept failing move down.
+    """
+    odds = build_pass_odds(past or [])
     gkp = load_gkp_lookup(workspace.gkp)
     audited_keywords = [row["keyword"] for row in load_audited(workspace)]
     audited = {canonicalize_for_dedup(k) for k in audited_keywords}
@@ -372,7 +395,8 @@ def select_audit_candidates(workspace: config.Workspace, industry: str = "all") 
         demand *= config.AUDIT_NATIVE_FACTOR if is_google_native_tool(keyword) else 1.0
         # A new site cannot win "mortgage calculator"; spend credits there last.
         demand *= config.HEAD_TERM_FACTOR if volume[0] >= config.HEAD_TERM_MIN_SEARCHES else 1.0
-        candidates.append({**best, "_demand": demand, "_priority": _priority(demand, best["industry"])})
+        candidate = {**best, "_demand": demand, "_volume_low": volume[0]}
+        candidates.append({**candidate, "_priority": _priority(candidate, best["industry"], odds)})
     # On a tie, prefer a phrase people typed (autocomplete) over Planner's, and the plainer wording.
     candidates.sort(
         key=lambda c: (-c["_priority"], c["source"] == "planner", len(c["keyword"].split()), c["keyword"])
@@ -395,6 +419,7 @@ def run_serp_audit(
     *,
     industry: str = "all",
     budget: int = config.DEFAULT_SERP_BUDGET,
+    past: list[dict[str, Any]] | None = None,
     serper_api_key: str | None = None,
     gemini_api_key: str | None = None,
     session: requests.Session | None = None,
@@ -402,7 +427,7 @@ def run_serp_audit(
     gemini_delay_sec: float = config.GEMINI_DELAY_SEC,
 ) -> dict[str, Any]:
     """Audit up to `budget` new keywords, saving progress as it goes."""
-    candidates = select_audit_candidates(workspace, industry)
+    candidates = select_audit_candidates(workspace, industry, past)
     # Triage is free, so look past the budget and spend credits only on real tool searches.
     shortlist = candidates[: max(0, budget) * 3]
     labels = triage_keywords(
@@ -418,8 +443,11 @@ def run_serp_audit(
     ]
     chosen = [c for c in shortlist if c["keyword"] not in set(rejected)]
     # A keyword is found under one seed's industry but may be about another; now its real topic is known.
-    chosen.sort(key=lambda c: -_priority(c["_demand"], labels[c["keyword"]]["topic"]))  # stable: keeps tie order
-    chosen = _share_between_topics(chosen, labels, max(0, budget))
+    odds = build_pass_odds(past or [])
+    chosen.sort(key=lambda c: -_priority(c, labels[c["keyword"]]["topic"], odds))  # stable: keeps tie order
+    chosen = _share_between_topics(
+        chosen, labels, max(0, budget), [row["keyword"] for row in load_audited(workspace)]
+    )
 
     serper_cache = DiskCache(config.CACHE_DIR, namespace="serper")
     gemini_cache = DiskCache(config.CACHE_DIR, namespace="gemini")

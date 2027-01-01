@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
+from collections.abc import Callable
 from typing import Any
 
 import config
@@ -107,6 +109,27 @@ def estimate_revenue(
         "revenue_likely": round(revenue[1], 2),
         "revenue_high": round(revenue[2], 2),
     }
+
+
+def build_pass_odds(rows: list[dict[str, Any]]) -> Callable[[str, int], float]:
+    """Learn from ranked keywords how often a topic and a search volume turn out winnable (BUILD)."""
+    wins: Counter[tuple[str, Any]] = Counter()
+    seen: Counter[tuple[str, Any]] = Counter()
+    for row in rows:
+        if row["verdict"] in {"BUILD", "TOO_HARD"} and row["volume_low"]:
+            for key in (("all", 0), ("topic", row["topic"]), ("size", len(str(int(row["volume_low"]))))):
+                seen[key] += 1
+                wins[key] += row["verdict"] == "BUILD"
+    prior = config.AUDIT_ODDS_PRIOR
+    average = (wins["all", 0] + 1) / (seen["all", 0] + 2)
+
+    def _rate(key: tuple[str, Any]) -> float:
+        return (wins[key] + prior * average) / (seen[key] + prior)
+
+    def odds(topic: str, volume_low: int) -> float:
+        return _rate(("topic", topic)) * _rate(("size", len(str(int(volume_low))))) / average
+
+    return odds
 
 
 def opportunity_score(revenue_likely: float, trend: str) -> float:

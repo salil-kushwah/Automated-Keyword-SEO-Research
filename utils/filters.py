@@ -97,12 +97,12 @@ def matches_blocklist(text: str) -> bool:
 
 _UNIT = (
     r"(?:inch(?:es)?|in|cm|mm|centimet(?:er|re)s?|millimet(?:er|re)s?|feet|foot|ft|met(?:er|re)s?|miles?|"
-    r"kilomet(?:er|re)s?|km|yards?|kg|kgs|kilos?|kilograms?|lbs?|pounds?|ounces?|oz|grams?|grammes?|lit(?:er|re)s?|"
+    r"kilomet(?:er|re)s?|km|yards?|kg|kgs|kilos?|libras?|kilograms?|lbs?|pounds?|ounces?|oz|grams?|grammes?|lit(?:er|re)s?|"
     r"gallons?|ml|cups?|celsius|fahrenheit|f[ae]r[a-z]+|centigrade|centig|0z|c|f|mph|kph|acres?|hectares?|mb|gb|tb|kb)"
 )
-_UNIT_PAIR_RE = re.compile(rf"^{_UNIT} (?:to|in|into) {_UNIT}$")
+_UNIT_PAIR_RE = re.compile(rf"^{_UNIT} (?:to|in|into|and) {_UNIT}$")
 _CONVERSION_FILLER_RE = re.compile(
-    r"^\d+(?:\.\d+)? |\b(?:convert(?:er|ing|idor)?|transfer|conversions?|calculat(?:e|or)|changing|change|chart|degrees?|from|of|for)\b"
+    r"^\d+(?:\.\d+)? |\b(?:convert(?:er|ing|idor)?|transfer|conversions?|calculat(?:e|or)|changing|change|chart|degrees?|weight|height|from|of|for)\b"
 )
 
 
@@ -110,7 +110,7 @@ _AUDIT_SYNONYMS = {
     "maker": "generator", "creator": "generator", "builder": "generator", "create": "generator",
     "finder": "solver", "helper": "solver", "checker": "test", "check": "test", "tester": "test",
     "ampere": "amp", "kw": "kilowatt", "w": "watt", "wattage": "watt", "hp": "horsepower",
-    "compounding": "compound", "compounded": "compound", "payroll": "paycheck", "financial": "finance",
+    "compounding": "compound", "compounded": "compound", "int": "interest", "payroll": "paycheck", "financial": "finance",
 }
 _AUDIT_FILLER = {
     "to", "calculator", "calculate", "converter", "convert", "conversion", "counter", "for", "of", "in", "my", "best",

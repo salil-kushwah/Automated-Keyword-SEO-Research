@@ -133,6 +133,7 @@ def test_google_native_tools() -> None:
     assert is_google_native_tool("inches to cm")
     assert is_google_native_tool("mortgage calculator")
     assert is_google_native_tool("russian to french")
+    assert is_google_native_tool("pounds to kilograms weight")
     assert not is_google_native_tool("commercial mortgage calculator")
 
 
