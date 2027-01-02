@@ -15,6 +15,7 @@ import config
 import main as cli
 from pipeline.feedback import compute_calibration, import_gsc, load_gsc, measured_click_share
 from pipeline.harvest import run_harvest
+from pipeline.rank import run_rank
 from pipeline.serp_audit import (
     SerpAIClassification,
     align_classifications,
@@ -412,3 +413,116 @@ def test_a_too_hard_variant_lends_no_volume() -> None:
 def test_known_label_mistakes_are_corrected(monkeypatch) -> None:
     monkeypatch.setattr(config, "KEYWORD_CORRECTIONS", {"deck checker": {"topic": "game_helpers"}})
     assert triage_keywords({"deck checker": "trades_diy"}, gemini_api_key="")["deck checker"]["topic"] == "game_helpers"
+
+
+def test_a_medical_keyword_never_joins_a_build_page() -> None:
+    from pipeline.rank import group_rows
+
+    def row(keyword: str, verdict: str, volume: tuple[int, int, int]) -> dict:
+        return {"keyword": keyword, "verdict": verdict, "_volume": volume, "_urls": {"a", "b", "c"}}
+
+    build = row("ratio calculator", "BUILD", (10, 30, 100))
+    medical = row("dose ratio calculator", "REVIEW", (1000, 3000, 10_000))
+    also_medical = row("dosage ratio calculator", "REVIEW", (10, 30, 100))
+    first, second = group_rows([build, medical, also_medical])
+    assert (first["variants"], first["_volume"]) == ([], (10, 30, 100))
+    assert (second["verdict"], second["variants"]) == ("REVIEW", ["dosage ratio calculator"])
+
+
+def _medical_and_dev(workspace: config.Workspace) -> None:
+    """One audited medical keyword, one audited developer keyword, one medical keyword never audited."""
+    health = {**audited_row("bmi calculator"), "industry": "science_stats"}
+    _ready(workspace, {"bmi calculator": 5000, "json viewer": 5000, "dosage calculator": 900}, [health, audited_row("json viewer")])
+    row = {"keyword": "dosage calculator", "industry": "science_stats", "schema_version": 2}
+    atomic_write_json(workspace.raw_keywords, {"keywords": [row]})
+
+
+def test_report_without_build_still_shows_what_needs_judgement(workspace, ranks) -> None:
+    _medical_and_dev(workspace)
+    res = run_rank(workspace, industry="science_stats", ranks=ranks)
+    report = workspace.report.read_text(encoding="utf-8")
+    assert "No keyword currently qualifies as BUILD" in report
+    assert "Needs your judgement" in report and "**bmi calculator**" in report
+    assert "- dosage calculator (900+ searches/mo)" in report
+    assert [r["keyword"] for r in res["in_scope"]] == ["bmi calculator"]
+    assert res["verdicts"]["BUILD"] == 0 and len(res["rows"]) == 2  # the CSV keeps every topic
+
+
+def test_industry_narrows_the_screen_and_the_report_survives_later_steps(workspace, ranks, monkeypatch, capsys) -> None:
+    _medical_and_dev(workspace)
+    monkeypatch.setattr("pipeline.rank.load_domain_ranks", lambda _domains: ranks)
+    assert cli.main(["--step", "rank", "--industry", "science_stats"]) == 0
+    out = capsys.readouterr().out
+    assert "REVIEW 1" in out and "json viewer" not in out
+    before = workspace.report.read_text(encoding="utf-8")
+    assert cli.main(["--step", "volume", "--industry", "science_stats"]) == 0
+    assert workspace.report.read_text(encoding="utf-8") == before
+
+
+def test_next_command_keeps_market_and_topic(capsys) -> None:
+    res = {"missing_count": 1, "dropped_as_not_tools": 0, "files": ["batch_01.txt"]}
+    args = cli.parse_args(["--country", "ca", "--language", "fr", "--industry", "dev_ai"])
+    cli._print_batches(res, cli._same_scope_flags(args))
+    assert "main.py --country ca --language fr --industry dev_ai --gkp" in capsys.readouterr().out
+    assert cli._same_scope_flags(cli.parse_args([])) == ""
+
+
+@pytest.mark.parametrize("flags", [["--country", "usa"], ["--country", "../x"], ["--language", "../x"]])
+def test_bad_market_codes_are_refused(flags: list[str], tmp_path: Path, capsys) -> None:
+    assert cli.main(["--dry-run", *flags]) == 1
+    assert "code" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+
+
+def _mine(workspace: config.Workspace, ranks, pages: dict[str, str | int]) -> dict:
+    """Run the miner against fake pages: text means 200, a number is that status, missing means 404."""
+
+    def respond(_n, url, _kwargs):
+        page = pages.get(url, 404)
+        text = page if isinstance(page, str) else ""
+        return SimpleNamespace(status_code=200 if text else page, content=text.encode(), text=text)
+
+    return run_sitemap_miner(workspace, ranks=ranks, session=_session(respond), delay_sec=0)
+
+
+def _urlset(*urls: str) -> str:
+    return "<urlset>" + "".join(f"<url><loc>{u}</loc></url>" for u in urls) + "</urlset>"
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_a_site_that_is_down_is_tried_again_but_not_forever(workspace, ranks, status: int) -> None:
+    atomic_write_json(workspace.audited, {"opportunities": [audited_row("hay calculator", ["small.net"])]})
+    down = {"https://small.net/sitemap.xml": status, "https://small.net/robots.txt": status}
+    assert _mine(workspace, ranks, down)["domains_checked"] == 1
+    up = {"https://small.net/sitemap.xml": _urlset("https://small.net/bale-weight-calculator")}
+    assert _mine(workspace, ranks, up)["new_keywords"] == 1
+    assert _mine(workspace, ranks, up)["domains_checked"] == 0
+
+    atomic_write_json(workspace.sitemap_keywords, {})
+    for _ in range(config.SITEMAP_MAX_ATTEMPTS):
+        _clear_sitemap_cache()
+        assert _mine(workspace, ranks, down)["domains_checked"] == 1
+    assert _mine(workspace, ranks, down)["domains_checked"] == 0
+
+
+def _clear_sitemap_cache() -> None:
+    for file in (config.CACHE_DIR / "sitemaps").glob("*.json"):
+        file.unlink()
+
+
+def test_every_sitemap_in_robots_is_tried(workspace, ranks) -> None:
+    atomic_write_json(workspace.audited, {"opportunities": [audited_row("hay calculator", ["small.net"])]})
+    pages = {
+        "https://small.net/robots.txt": "Sitemap: https://small.net/dead.xml\nSitemap: https://small.net/live.xml",
+        "https://small.net/live.xml": _urlset("https://small.net/bale-weight-calculator"),
+    }
+    assert _mine(workspace, ranks, pages)["new_keywords"] == 1
+
+
+def test_a_second_site_does_not_recount_or_take_over_a_keyword(workspace, ranks) -> None:
+    for domain, new in (("first.net", 1), ("second.net", 0)):
+        atomic_write_json(workspace.audited, {"opportunities": [audited_row("hay calculator", [domain])]})
+        pages = {f"https://{domain}/sitemap.xml": _urlset(f"https://{domain}/bale-weight-calculator")}
+        assert _mine(workspace, ranks, pages)["new_keywords"] == new
+    (stored,) = load_json(workspace.sitemap_keywords, {})["keywords"]
+    assert stored["source_domain"] == "first.net"

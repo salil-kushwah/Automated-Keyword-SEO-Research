@@ -25,7 +25,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(
         description="Find micro-tool ideas with proven search volume, realistic difficulty, and ad value.",
-        epilog="Steps run in this order: " + " -> ".join(STEPS),
+        epilog="A full run goes: harvest -> audit -> sitemaps -> trends -> rank -> volume. "
+        "The keyword lists come last so they include everything just found.",
     )
     parser.add_argument("--step", choices=[*STEPS, "all"], default="all", help="Stage to run (default: all).")
     parser.add_argument(
@@ -110,7 +111,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             print("[Harvest] Google stopped answering. Results so far are saved; re-run later.")
 
     if "audit" in steps:
-        past = run_rank(workspace, fx_override=args.fx_to_usd)["rows"]
+        past = run_rank(workspace, fx_override=args.fx_to_usd, write=False)["rows"]
         res = run_serp_audit(workspace, industry=args.industry, budget=args.budget, past=past)
         print(f"[Audit] {res['audited_this_run']}/{res['selected']} audited, {res['serper_calls']} Serper credits used, "
               f"{len(res['rejected_by_triage'])} rejected before spending, {len(res['failed'])} failed, "
@@ -124,7 +125,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         print(f"[Sitemaps] {res['domains_checked']} new sites checked, {res['new_keywords']} new keywords")
 
     if "trends" in steps:
-        ranked = run_rank(workspace, fx_override=args.fx_to_usd)["rows"]
+        ranked = run_rank(workspace, fx_override=args.fx_to_usd, write=False)["rows"]
         worth_checking = [r["keyword"] for r in ranked if r["verdict"] in {"BUILD", "REVIEW"}]
         res = run_trends(workspace, worth_checking, trends_csv=args.trends_csv)
         print(f"[Trends] {res['updated']} updated, {res['stored']} stored")
@@ -137,9 +138,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     # Last, so the lists include everything discovered above.
     if "volume" in steps:
-        ranked = run_rank(workspace, fx_override=args.fx_to_usd)["rows"]
+        ranked = run_rank(workspace, fx_override=args.fx_to_usd, write=False)["rows"]
         too_hard = frozenset(k for r in ranked if r["verdict"] == "TOO_HARD" for k in (r["keyword"], *r["variants"]))
-        _print_batches(export_gkp_batches(workspace, args.industry, too_hard))
+        _print_batches(export_gkp_batches(workspace, args.industry, too_hard), _same_scope_flags(args))
     return 2 if stopped else 0
 
 
@@ -148,12 +149,19 @@ def _print_rank(res: dict[str, Any]) -> None:
         print("[Rank] Nothing audited yet.")
         return
     print("[Rank] " + ", ".join(f"{name} {count}" for name, count in res["verdicts"].items() if count))
-    for row in [r for r in res["rows"] if r["verdict"] == "BUILD"][:10]:
+    for row in [r for r in res["in_scope"] if r["verdict"] == "BUILD"][:10]:
         print(f"  {row['rank']:>3}. {row['keyword']:<36} score {row['score']:>5.1f}  {row['reason']}")
     print(f"  -> {res['csv']}\n  -> {res['report']}")
 
 
-def _print_batches(res: dict[str, Any]) -> None:
+def _same_scope_flags(args: argparse.Namespace) -> str:
+    """Repeat the market and topic options, so the next command works on the same data."""
+    flags = [("--country", args.country), ("--language", args.language)]
+    flags.append(("--industry", args.industry if args.industry != "all" else None))
+    return "".join(f" {name} {value}" for name, value in flags if value)
+
+
+def _print_batches(res: dict[str, Any], flags: str = "") -> None:
     if not res["missing_count"]:
         print("[Volume] Every keyword has Keyword Planner data.")
         return
@@ -161,7 +169,7 @@ def _print_batches(res: dict[str, Any]) -> None:
           "'Get search volume and forecasts', paste each file below, and download 'Historical metrics' as CSV:")
     for file in res["files"]:
         print(f"  {file}")
-    print("  Then run: python main.py --gkp <downloaded file or folder>")
+    print(f"  Then run: python main.py{flags} --gkp <downloaded file or folder>")
 
 
 def main(argv: list[str] | None = None) -> int:

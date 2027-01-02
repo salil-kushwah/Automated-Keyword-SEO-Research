@@ -15,6 +15,8 @@ Everything runs on free data. The one manual job is pasting keyword lists into G
 | `trends` | Checks direction and seasonality of BUILD keywords | Google Trends |
 | `rank` | Scores everything and writes the build plan | Local |
 
+A full run (`python main.py`) does `volume` last, so the lists include everything the other steps just found.
+
 Audit credits are only spent on keywords that have at least 100 searches a month and that have not been audited before.
 
 ## Setup
@@ -50,21 +52,21 @@ python main.py --gkp path\to\folder
 |---|---|
 | `--dry-run` | Show what would run, with no requests and no writes |
 | `--budget 50` | Limit new keywords audited (1 Serper credit each, default 100) |
-| `--industry dev_ai` | Work on one topic |
-| `--country gb --language en` | Another market. Its data is kept in its own folders |
+| `--industry dev_ai` | Work on one topic. The CSV still holds every topic |
+| `--country gb --language en` | Another market (two-letter country code). Its data is kept in its own folders |
 | `--deep` | Harvest extra platform variations |
 | `--trends-csv FILE` | Use a downloaded `multiTimeline.csv` if Google Trends blocks requests |
 | `--gsc FILE` | Import a Search Console export once your pages are live |
 | `--fx-to-usd 0.0107` | Override the exchange rate (otherwise fetched automatically) |
 
-Exit code 2 means the run stopped early (quota, credits, or rate limit). Progress is saved, so run it again later.
+Exit code 2 means the harvest or audit stopped early (quota, credits, or rate limit). Progress is saved, so run it again later. A Google Trends outage only prints a warning, because trends are a small adjustment.
 
 ## Verdicts
 
 | Verdict | Meaning |
 |---|---|
 | `BUILD` | Real tool search, 100+ searches/month even at the low end, difficulty 55 or less |
-| `REVIEW` | Would be BUILD, but needs your judgement (medical topics) |
+| `REVIEW` | Would be BUILD, but needs your judgement (medical topics). New medical keywords are not audited; the report lists them under "Medical keywords left out" |
 | `TOO_HARD` | Strong sites own page one |
 | `NEEDS_VOLUME` | Audited, but not in Keyword Planner data yet |
 | `LOW_DEMAND` | May be under 100 searches/month |

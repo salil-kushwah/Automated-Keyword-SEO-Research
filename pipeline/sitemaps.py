@@ -24,7 +24,7 @@ from utils.filters import (
     is_support_subdomain,
     matches_blocklist,
 )
-from utils.storage import atomic_write_json, load_json, upsert_records
+from utils.storage import atomic_write_json, filter_compatible_records, load_json, upsert_records
 
 _DATE_ARCHIVE_RE = re.compile(r"/(?:19|20)\d{2}/\d{2}/")
 _LONG_NUMERIC_ID_RE = re.compile(r"\b\d{4,}\b")
@@ -101,7 +101,7 @@ def _fetch_text_cached(
         status_code = 0
         text = ""
 
-    if status_code != 0 and status_code < 500:
+    if not _is_temporary(status_code):
         cache.set(url, {"status_code": status_code, "text": text}, metadata={"url": url})
     if delay_sec > 0:
         time.sleep(delay_sec)
@@ -179,6 +179,11 @@ def slug_url_to_keyword(url: str) -> str | None:
     return keyword
 
 
+def _is_temporary(status_code: int) -> bool:
+    """No answer, rate limited, or a server error: worth asking again on another day."""
+    return status_code == 0 or status_code == 429 or status_code >= 500
+
+
 def _mine_domain_urls(
     domain: str,
     cache: DiskCache,
@@ -186,59 +191,39 @@ def _mine_domain_urls(
     timeout_sec: int,
     delay_sec: float,
     max_child_sitemaps: int,
-) -> tuple[list[str], int, int]:
-    """Fetch `/sitemap.xml` (falling back to `/robots.txt`) and extract URLs."""
-    hits = 0
-    calls = 0
+) -> tuple[list[str], int, int, bool]:
+    """Fetch `/sitemap.xml` (falling back to `/robots.txt`) and extract URLs.
 
-    sitemap_url = f"https://{domain}/sitemap.xml"
-    status, text, cached = _fetch_text_cached(
-        sitemap_url, cache=cache, session=session, timeout_sec=timeout_sec, delay_sec=delay_sec
-    )
-    hits += 1 if cached else 0
-    calls += 0 if cached else 1
+    Returns `(urls, cache_hits, network_calls, retry_later)`.
+    """
+    hits = calls = 0
+    temporary = False
 
-    is_index, locs = (False, [])
-    if status == 200 and text:
-        is_index, locs = parse_sitemap_xml(text)
-
-    if not locs:
-        robots_url = f"https://{domain}/robots.txt"
-        r_status, r_text, r_cached = _fetch_text_cached(
-            robots_url, cache=cache, session=session, timeout_sec=timeout_sec, delay_sec=delay_sec
+    def _fetch(url: str) -> str:
+        nonlocal hits, calls, temporary
+        status, text, cached = _fetch_text_cached(
+            url, cache=cache, session=session, timeout_sec=timeout_sec, delay_sec=delay_sec
         )
-        hits += 1 if r_cached else 0
-        calls += 0 if r_cached else 1
-        if r_status == 200 and r_text:
-            for alt_url in parse_robots_sitemaps(r_text)[:1]:
-                a_status, a_text, a_cached = _fetch_text_cached(
-                    alt_url, cache=cache, session=session, timeout_sec=timeout_sec, delay_sec=delay_sec
-                )
-                hits += 1 if a_cached else 0
-                calls += 0 if a_cached else 1
-                if a_status == 200 and a_text:
-                    is_index, locs = parse_sitemap_xml(a_text)
-                    break
+        hits += cached
+        calls += not cached
+        temporary = temporary or _is_temporary(status)
+        return text if status == 200 else ""
 
+    is_index, locs = parse_sitemap_xml(_fetch(f"https://{domain}/sitemap.xml"))
     if not locs:
-        return [], hits, calls
+        for alt_url in parse_robots_sitemaps(_fetch(f"https://{domain}/robots.txt"))[:max_child_sitemaps]:
+            is_index, locs = parse_sitemap_xml(_fetch(alt_url))
+            if locs:
+                break
 
+    urls = locs
     if is_index:
-        page_urls: list[str] = []
+        urls = []
         # Big sites split sitemaps by type; the ones named after tools are what we came for.
         ordered = sorted(locs, key=lambda u: not re.search(r"tool|calc|convert|generat|page", u, re.IGNORECASE))
         for child_url in ordered[:max_child_sitemaps]:
-            c_status, c_text, c_cached = _fetch_text_cached(
-                child_url, cache=cache, session=session, timeout_sec=timeout_sec, delay_sec=delay_sec
-            )
-            hits += 1 if c_cached else 0
-            calls += 0 if c_cached else 1
-            if c_status == 200 and c_text:
-                _, child_locs = parse_sitemap_xml(c_text)
-                page_urls.extend(child_locs)
-        return page_urls, hits, calls
-
-    return locs, hits, calls
+            urls.extend(parse_sitemap_xml(_fetch(child_url))[1])
+    return urls, hits, calls, temporary and not urls
 
 
 def run_sitemap_miner(
@@ -260,18 +245,20 @@ def run_sitemap_miner(
         )
     existing = load_json(workspace.sitemap_keywords, {})
     mined_before = set(existing.get("domains_mined") or [])
+    unreachable: dict[str, int] = dict(existing.get("domains_unreachable") or {})
     domains = collect_sitemap_domains(
         opportunities, ranks, industry=industry, max_domains=max_domains, skip_roots=mined_before
     )
 
     cache = DiskCache(config.CACHE_DIR, namespace="sitemaps")
     http = session or requests.Session()
-    seen = {str(opp["keyword"]).strip().lower() for opp in opportunities}
+    known, _ = filter_compatible_records(existing.get("keywords") or [], config.DATA_SCHEMA_VERSION)
+    seen = {str(row["keyword"]).strip().lower() for row in [*opportunities, *known]}
     mined: list[dict[str, Any]] = []
     cache_hits = network_calls = 0
 
     for entry in domains:
-        urls, hits, calls = _mine_domain_urls(
+        urls, hits, calls, retry_later = _mine_domain_urls(
             domain=entry["domain"],
             cache=cache,
             session=http,
@@ -281,7 +268,13 @@ def run_sitemap_miner(
         )
         cache_hits += hits
         network_calls += calls
-        mined_before.add(extract_root_domain(entry["domain"]))
+        root = extract_root_domain(entry["domain"])
+        failures = unreachable.pop(root, 0) + 1 if retry_later else 0
+        if retry_later and failures < config.SITEMAP_MAX_ATTEMPTS:
+            unreachable[root] = failures
+            continue
+        unreachable.pop(root, None)
+        mined_before.add(root)
         domain_hits = 0
         for url in urls:
             keyword = slug_url_to_keyword(url)
@@ -315,6 +308,7 @@ def run_sitemap_miner(
             "schema_version": config.DATA_SCHEMA_VERSION,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "domains_mined": sorted(mined_before),
+            "domains_unreachable": unreachable,
             "total_keywords": len(merged),
             "keywords": merged,
         },

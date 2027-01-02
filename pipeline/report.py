@@ -37,7 +37,13 @@ def group_sites(rows: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, An
     return sorted(sites.items(), key=lambda s: -sum(r["revenue_likely"] for r in s[1]))
 
 
-def render_report(rows: list[dict[str, Any]], *, workspace: config.Workspace, calibration: float) -> str:
+def render_report(
+    rows: list[dict[str, Any]],
+    *,
+    workspace: config.Workspace,
+    calibration: float,
+    unchecked_medical: list[dict[str, Any]] | None = None,
+) -> str:
     """Return the Markdown build plan."""
     build = [r for r in rows if r["verdict"] == "BUILD"]
     review = [r for r in rows if r["verdict"] == "REVIEW"]
@@ -64,11 +70,11 @@ def render_report(rows: list[dict[str, Any]], *, workspace: config.Workspace, ca
     ]
     if needs_volume:
         lines += [f"> {needs_volume} audited keywords still need Keyword Planner volume.", ""]
-    if not build:
-        return "\n".join([*lines, "No keyword currently qualifies as BUILD.", ""])
-
     sites = group_sites(build)
-    lines += ["## Sites, best first", "", "| Site topic | Tools | Likely revenue/mo | Start with |", "|---|---:|---:|---|"]
+    if build:
+        lines += ["## Sites, best first", "", "| Site topic | Tools | Likely revenue/mo | Start with |", "|---|---:|---:|---|"]
+    else:
+        lines.append("No keyword currently qualifies as BUILD.")
     for topic, tools in sites:
         total = sum(r["revenue_likely"] for r in tools)
         lines.append(f"| {topic} | {len(tools)} | ${total:,.2f} | {tools[0]['keyword']} |")
@@ -106,4 +112,15 @@ def render_report(rows: list[dict[str, Any]], *, workspace: config.Workspace, ca
     if review:
         lines += ["", "## Needs your judgement", ""]
         lines += [f"- **{r['keyword']}** ({_volume(r)} searches/mo): {r['reason']}" for r in review]
+    if unchecked_medical:
+        lines += [
+            "",
+            "## Medical keywords left out",
+            "",
+            f"{len(unchecked_medical)} medical searches have enough volume but were never checked on Google, because "
+            "they need expert-checked content. If one is not really medical, correct it in `KEYWORD_CORRECTIONS` in "
+            "`config.py` and the next audit will include it.",
+            "",
+        ]
+        lines += [f"- {c['keyword']} ({c['volume_low']:,}+ searches/mo)" for c in unchecked_medical]
     return "\n".join([*lines, ""])

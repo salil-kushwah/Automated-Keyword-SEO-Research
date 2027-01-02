@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,10 @@ def get_workspace(country: str | None = None, language: str | None = None) -> Wo
     """Resolve locale paths. us/en keeps the original top-level folders."""
     gl = (country or DEFAULT_COUNTRY).strip().lower() or "us"
     hl = (language or DEFAULT_LANGUAGE).strip().lower().split("-")[0] or "en"
+    if not re.fullmatch(r"[a-z]{2}", gl):
+        raise ValueError(f"'{gl}' is not a two-letter country code. Use us, gb, ca, in, and so on.")
+    if not re.fullmatch(r"[a-z]{2,3}", hl):
+        raise ValueError(f"'{hl}' is not a language code. Use en, fr, de, and so on.")
     if (gl, hl) == ("us", "en"):
         return Workspace(gl, hl, DATA_DIR, OUTPUT_DIR)
     return Workspace(gl, hl, DATA_DIR / f"{gl}-{hl}", OUTPUT_DIR / f"{gl}-{hl}")
@@ -602,6 +607,11 @@ KEYWORD_CORRECTIONS: dict[str, dict[str, object]] = {
     "rpg builder": {"is_tool_query": False},  # game engines to install
     "builder planner": {"is_tool_query": False},  # paper planners
     "fence generator": {"is_tool_query": False},  # electric fence hardware
+    "z score calculator": {"is_medical": False},  # statistics
+    "z score generator": {"is_medical": False},
+    "z score solver": {"is_medical": False},
+    "dilution calculator": {"is_medical": False},  # lab chemistry
+    "invoice due date calculator": {"is_medical": False},  # "due date" reads as pregnancy
 }
 AUDIT_NATIVE_FACTOR = 0.01  # Google shows its own tool, so audit these last too
 DEFAULT_SERP_BUDGET = 100  # max NEW keywords (= paid Serper credits) per run
@@ -742,6 +752,7 @@ FX_URL = "https://api.frankfurter.dev/v1/latest"
 
 MAX_SITEMAP_DOMAINS = 25
 MAX_CHILD_SITEMAPS = 3
+SITEMAP_MAX_ATTEMPTS = 3  # runs to try a site that does not answer before giving up on it
 MAX_SITEMAP_KEYWORDS = 1000
 MAX_KEYWORDS_PER_DOMAIN = 60
 SITEMAP_TIMEOUT_SEC = 8

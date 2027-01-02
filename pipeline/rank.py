@@ -11,7 +11,7 @@ import pandas as pd
 import config
 from pipeline.feedback import compute_calibration, load_gsc, measured_click_share
 from pipeline.report import render_report
-from pipeline.serp_audit import align_classifications, correct_page_types, find_dominant_domain
+from pipeline.serp_audit import align_classifications, correct_page_types, find_dominant_domain, select_audit_candidates
 from pipeline.triage import triage_keywords
 from pipeline.volume import load_audited, volume_range
 from utils.domain_rank import DomainRanks, load_domain_ranks
@@ -128,6 +128,9 @@ def group_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             canonical = canonicalize_for_dedup(row["keyword"])
             for other in kept:
                 if other["verdict"] == "SKIP":
+                    continue
+                # A medical keyword inside a BUILD page would lose its warning and lend its searches.
+                if row["verdict"] == "REVIEW" and other["verdict"] != "REVIEW":
                     continue
                 same_words = canonicalize_for_dedup(other["keyword"]) == canonical
                 if same_words or len(row["_urls"] & other["_urls"]) >= 3:
@@ -320,6 +323,20 @@ def _write_csv(rows: list[dict[str, Any]], path: Path) -> Path:
         return alternative
 
 
+def unchecked_medical(workspace: config.Workspace, industry: str = "all") -> list[dict[str, Any]]:
+    """Medical tool keywords with enough volume that the audit leaves out, biggest first. Free: no requests."""
+    candidates = select_audit_candidates(workspace)
+    labels = triage_keywords({c["keyword"]: c["industry"] for c in candidates}, gemini_api_key="")
+    found = [
+        {"keyword": c["keyword"], "volume_low": c["_volume_low"]}
+        for c in candidates
+        if labels[c["keyword"]]["is_medical"]
+        and labels[c["keyword"]]["is_tool_query"]
+        and industry in {"all", labels[c["keyword"]]["topic"], c["industry"]}
+    ]
+    return sorted(found, key=lambda c: (-c["volume_low"], c["keyword"]))
+
+
 def run_rank(
     workspace: config.Workspace,
     *,
@@ -327,11 +344,16 @@ def run_rank(
     fx_override: float | None = None,
     ranks: DomainRanks | None = None,
     labels: dict[str, dict[str, Any]] | None = None,
+    write: bool = True,
 ) -> dict[str, Any]:
-    """Rank everything audited so far and write the CSV and report together."""
+    """Rank everything audited so far and write the CSV and report together.
+
+    The CSV and `rows` always hold every topic. `industry` narrows the report, `in_scope`, and `verdicts`.
+    `write=False` only computes, for steps that need the ranking as input.
+    """
     audited = load_audited(workspace)
     if not audited:
-        return {"total": 0, "verdicts": {}, "csv": None, "report": None, "rows": []}
+        return {"total": 0, "verdicts": {}, "csv": None, "report": None, "rows": [], "in_scope": []}
     if ranks is None:
         ranks = load_domain_ranks(
             str(r.get("domain") or "") for item in audited for r in item.get("organic_results") or []
@@ -342,15 +364,24 @@ def run_rank(
         )
     rows, calibration = build_rows(workspace, ranks=ranks, labels=labels, fx_override=fx_override)
     rows = score_rows(rows, calibration)
-    csv_path = _write_csv(rows, workspace.csv)
     in_scope = [r for r in rows if industry == "all" or industry in {r["topic"], r["industry"]}]
-    atomic_write_text(workspace.report, render_report(in_scope, workspace=workspace, calibration=calibration))
-    verdicts = {v: sum(r["verdict"] == v for r in rows) for v in VERDICT_ORDER}
+    csv_path = None
+    if write:
+        csv_path = _write_csv(rows, workspace.csv)
+        report = render_report(
+            in_scope,
+            workspace=workspace,
+            calibration=calibration,
+            unchecked_medical=unchecked_medical(workspace, industry),
+        )
+        atomic_write_text(workspace.report, report)
+    verdicts = {v: sum(r["verdict"] == v for r in in_scope) for v in VERDICT_ORDER}
     return {
         "total": len(rows),
         "verdicts": verdicts,
         "calibration": calibration,
-        "csv": str(csv_path),
-        "report": str(workspace.report),
+        "csv": str(csv_path) if csv_path else None,
+        "report": str(workspace.report) if write else None,
         "rows": rows,
+        "in_scope": in_scope,
     }
